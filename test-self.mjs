@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
+
+// 1. Validate manifest.json, package.json, and referenced files
+const manifestPath = path.join(__dirname, 'manifest.json');
+const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+assert.equal(manifest.manifest_version, 3);
+assert.equal(manifest.version, '1.5.0');
+assert.ok(manifest.name.includes('豆包'));
+assert.ok(manifest.homepage_url.includes('z1251175960-cyber/doubao-context-viewer'));
+
+const pkgPath = path.join(__dirname, 'package.json');
+const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+assert.equal(pkg.version, '1.5.0');
+
+const fileRefs = new Set([
+  manifest.action?.default_popup,
+  ...Object.values(manifest.icons || {}),
+  ...Object.values(manifest.action?.default_icon || {}),
+  ...(manifest.content_scripts || []).flatMap((cs) => cs.js || []),
+]);
+for (const rel of fileRefs) {
+  assert.ok(rel, 'Manifest file ref should be non-empty');
+  const full = path.join(__dirname, rel);
+  assert.ok(fs.existsSync(full), `Referenced file missing: ${rel}`);
+}
+
+// 2. Validate PNG magic headers for generated icons
+for (const size of [16, 48, 128]) {
+  const pngPath = path.join(__dirname, 'assets', `icon${size}.png`);
+  const buf = fs.readFileSync(pngPath);
+  assert.ok(buf.length > 100, `Icon too small: icon${size}.png`);
+  assert.deepEqual(Array.from(buf.subarray(0, 8)), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  assert.equal(width, size);
+  assert.equal(height, size);
+}
+
+// 3. Test real content.js pure helpers (semver, tokenizer, cleaner, Magpie quota/waffle/headroom, exporters)
+const helpers = require('./content.js');
+assert.equal(helpers.VERSION, '1.5.0');
+assert.equal(helpers.GITHUB_REPO, 'z1251175960-cyber/doubao-context-viewer');
+assert.equal(helpers.DEFAULT_SETTINGS.contextBudget, 'auto');
+assert.equal(helpers.DEFAULT_SETTINGS.quotaDisplayMode, 'left');
+assert.equal(helpers.DEFAULT_SETTINGS.autoCheckUpdate, true);
+
+// 3a. Test compareSemver
+assert.equal(helpers.compareSemver('1.5.0', '1.4.0'), 1);
+assert.equal(helpers.compareSemver('v1.5.1', '1.5.0'), 1);
+assert.equal(helpers.compareSemver('1.5.0', 'v1.5.0'), 0);
+assert.equal(helpers.compareSemver('1.4.9', '1.5.0'), -1);
+assert.equal(helpers.compareSemver('2.0.0', '1.99.99'), 1);
+
+const zh = helpers.estimateTokens('今天天气真不错，帮我写一个快速排序算法。');
+assert.ok(zh.chars > 15 && zh.tokens >= 10 && zh.tokens <= 22, `Unexpected zh tokens: ${JSON.stringify(zh)}`);
+
+const en = helpers.estimateTokens('function quickSort(arr) { return arr.length <= 1 ? arr : arr; }');
+assert.ok(en.tokens >= 12 && en.tokens <= 30, `Unexpected en tokens: ${JSON.stringify(en)}`);
+
+const empty = helpers.estimateTokens('');
+assert.deepEqual(empty, { chars: 0, tokens: 0 });
+
+// 3b. Test cleanMessageText strips action bar and elapsed timer
+assert.equal(helpers.cleanMessageText(null), '');
+{
+  let removed = 0;
+  let remainingText = '正文第一段\n12s\n复制 分享 重新生成\n正文第二段';
+  const mockEl = {
+    cloneNode() {
+      const cloned = {
+        innerText: remainingText,
+        querySelectorAll(selector) {
+          assert.ok(selector.includes('message_action_bar'));
+          assert.ok(selector.includes('preamble-elapsed-timer'));
+          return [
+            { remove() { removed++; remainingText = remainingText.replace('\n12s', ''); cloned.innerText = remainingText; } },
+            { remove() { removed++; remainingText = remainingText.replace('\n复制 分享 重新生成', ''); cloned.innerText = remainingText; } },
+          ];
+        },
+      };
+      return cloned;
+    },
+  };
+  const cleaned = helpers.cleanMessageText(mockEl);
+  assert.equal(removed, 2);
+  assert.equal(cleaned, '正文第一段\n正文第二段');
+}
+
+// 3c. Test sanitizeUsageData strips sensitive identifiers (grant_id, uid, unknown fields)
+{
+  const rawSummary = {
+    uid: 'SECRET_UID_12345',
+    current_subscription: {
+      subscription_id: 'SECRET_SUB_ID',
+      end_time: 1798635016163,
+      display: { short_name: '免费体验', product_name: '个人订阅', secret_note: 'drop' },
+    },
+    member_info: { hasActiveSubscription: true, hasEnterpriseSubscription: false },
+    window_limit_section: {
+      usage_exhausted: false,
+      window_limit_groups: [
+        {
+          feature_group: 'general',
+          feature_group_name: '',
+          window_limits: [
+            { window_type: 2, used_percent: 0, used_amount: '0', total_amount: '2,100' },
+          ],
+        },
+      ],
+    },
+    incentive_quota_section: {
+      usage_exhausted: false,
+      window_limit_groups: [
+        {
+          feature_group: 'doubao_activity_reward_quota',
+          feature_group_name: '活动赠送额度',
+          window_limits: [
+            {
+              window_type: 3,
+              used_percent: 59,
+              used_amount: '2,489',
+              total_amount: '4,200',
+              end_time: 1796819876938,
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const rawReset = {
+    queried_at: '2026-12-09T06:05:18.212Z',
+    cards: {
+      status: 'ok',
+      data: {
+        hide_entry: false,
+        cards: [
+          { grant_id: 'SECRET_GRANT_1', status: 3, card_key: 'pc_quota_reset_card', source_display_text: '活动赠送' },
+          { grant_id: 'SECRET_GRANT_2', status: 4, card_key: 'quota_reset_card', source_display_text: '活动赠送' },
+        ],
+      },
+    },
+    balance: {
+      status: 'ok',
+      data: { available_count: 0, has_available_card: false, hide_entry: false },
+    },
+  };
+  const sanitized = helpers.sanitizeUsageData(rawSummary, rawReset);
+  const serialized = JSON.stringify(sanitized);
+  assert.ok(!serialized.includes('SECRET_UID_12345'), 'UID must be stripped');
+  assert.ok(!serialized.includes('SECRET_SUB_ID'), 'subscription_id must be stripped');
+  assert.ok(!serialized.includes('SECRET_GRANT_1'), 'grant_id must be stripped');
+  assert.equal(sanitized.reset_cards.cards.data.usedCardsCount, 1);
+  assert.equal(sanitized.reset_cards.cards.data.expiredCardsCount, 1);
+
+  const qView = helpers.computeQuotaView(sanitized, { nowMs: 1796796318000 });
+  assert.equal(qView.planName, '免费体验');
+  assert.equal(qView.productName, '个人订阅');
+  assert.equal(qView.windows.length, 2);
+  assert.equal(qView.windows[0].title, '活动赠送额度');
+  assert.equal(qView.windows[0].priorityTag, '当前优先扣减');
+  assert.equal(qView.windows[0].usedPct, 59);
+  assert.equal(qView.windows[0].leftPct, 41);
+  assert.equal(qView.windows[0].displayUsed, '2,489 / 4,200');
+  assert.equal(qView.windows[0].displayLeft, '1,711 / 4,200');
+  assert.ok(qView.windows[0].resetInText.includes('到期'));
+  assert.equal(qView.capsuleWindow.title, '活动赠送额度');
+  assert.equal(qView.windows[1].title, '个人套餐 · 近7天');
+  assert.equal(qView.windows[1].priorityTag, '主套餐');
+  assert.equal(qView.resets.availableCount, 0);
+  assert.equal(qView.resets.usedHistoryCount, 1);
+  assert.equal(qView.resets.expiredHistoryCount, 1);
+}
+
+// 3d. Test 5-hour window Magpie Pace math
+{
+  const nowMs = Date.UTC(2026, 11, 9, 10, 0, 0);
+  const endMs = nowMs + 2.5 * 3600 * 1000;
+  const q5h = helpers.computeQuotaView(
+    {
+      member_info: { hasActiveSubscription: true },
+      window_limit_section: {
+        usage_exhausted: false,
+        window_limit_groups: [
+          {
+            feature_group: 'general',
+            window_limits: [{ window_type: 1, used_percent: 72, end_time: endMs }],
+          },
+        ],
+      },
+    },
+    { nowMs }
+  );
+  assert.equal(q5h.windows[0].pacePct, 22);
+  assert.equal(q5h.windows[0].paceText, '偏快 +22%');
+}
+
+// 3e. Test allocateWaffleCells
+{
+  const emptyCells = helpers.allocateWaffleCells({ user: 0, assistant: 0, thinking: 0, media: 0 }, 300000, 200);
+  assert.equal(emptyCells.length, 200);
+  assert.ok(emptyCells.every((c) => c === null));
+
+  const smallCells = helpers.allocateWaffleCells({ user: 200, assistant: 1200, thinking: 300, media: 100 }, 300000, 200);
+  assert.equal(smallCells.length, 200);
+  assert.ok(smallCells.includes('user'));
+  assert.ok(smallCells.includes('assistant'));
+  assert.ok(smallCells.includes('thinking'));
+  assert.ok(smallCells.includes('media'));
+
+  const halfCells = helpers.allocateWaffleCells({ user: 50000, assistant: 100000, thinking: 0, media: 0 }, 300000, 200);
+  assert.equal(halfCells.filter((c) => c === 'user').length, 33);
+  assert.equal(halfCells.filter((c) => c === 'assistant').length, 67);
+}
+
+// 3f. Test computeHeadroomTurns
+{
+  assert.equal(helpers.computeHeadroomTurns([{ tokens: 500 }], 299500), null);
+  const hr = helpers.computeHeadroomTurns(
+    [{ tokens: 500 }, { tokens: 1500 }, { tokens: 3000 }, { tokens: 4000 }],
+    10000
+  );
+  assert.equal(hr, 10);
+}
+
+// 3g. Test Markdown and HTML export (v1.5.0 & modelName)
+const sampleTurns = [
+  { role: 'user', text: '请介绍一下你自己', chars: 8, tokens: 6 },
+  { role: 'assistant', text: '你好！我是豆包。\n\n我可以帮你写代码、查资料和总结文档。', chars: 29, tokens: 20 },
+];
+
+const md = helpers.buildMarkdownExport(sampleTurns, {
+  title: '测试对话',
+  modelName: 'DeepSeek V4.1 Flash · 最高 · 300K',
+  userLabel: '我',
+  assistantLabel: '豆包',
+  totalTokens: 26,
+  totalChars: 37,
+  brandHeader: true,
+});
+assert.ok(md.includes('# 测试对话'));
+assert.ok(md.includes('DeepSeek V4.1 Flash · 最高 · 300K'));
+assert.ok(md.includes('Doubao Context Viewer v1.5.0'));
+
+const html = helpers.buildHtmlExport(sampleTurns, {
+  title: '测试<XSS>对话',
+  modelName: 'DeepSeek V4.1 Flash',
+  userLabel: '我',
+  assistantLabel: '豆包',
+  fontPt: 12,
+  totalTokens: 26,
+});
+assert.ok(html.includes('测试&lt;XSS&gt;对话'));
+assert.ok(html.includes('Generated by Doubao Context Viewer v1.5.0'));
+
+console.log('ALL SELF TESTS PASSED (v1.5.0 manifest/package, semver, icons, tokenizer, cleanMessageText, Magpie quota/pace/waffle/headroom, Markdown/HTML export)');

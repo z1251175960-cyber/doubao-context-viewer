@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>豆包额度与上下文看板</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #1b1c20;
+      --card: #24252b;
+      --pill: #2e2f36;
+      --line: rgba(255, 255, 255, 0.085);
+      --fg: #ededf1;
+      --fg-2: #b9b9c1;
+      --muted: #8e8e98;
+      --accent: #a5b4fc;
+      --accent-fg: #14142a;
+      --green: #6fd99b;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f4f4f6;
+        --card: #ffffff;
+        --pill: #f1f1f4;
+        --line: #e3e3e8;
+        --fg: #1c1c21;
+        --fg-2: #4b4b53;
+        --muted: #76767f;
+        --accent: #4f46e5;
+        --accent-fg: #ffffff;
+        --green: #189a58;
+      }
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 332px;
+      padding: 14px;
+      font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      font-size: 12.5px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      margin-bottom: 11px;
+    }
+    .title-row { display: flex; align-items: center; gap: 6px; }
+    .title { font-weight: 600; font-size: 13.5px; }
+    .ver {
+      font-family: "Cascadia Mono", Consolas, monospace;
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--pill);
+      color: var(--fg-2);
+    }
+    .sub { font-size: 11px; color: var(--muted); margin-top: 1px; }
+    .meta-bar {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11px;
+    }
+    .meta-bar[hidden] { display: none; }
+    .meta-line { display: flex; justify-content: space-between; gap: 8px; }
+    .meta-line .k { color: var(--muted); }
+    .meta-line .v { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
+    .meta-line .v.good { color: var(--green); }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 11px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 9px 10px;
+    }
+    .label { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+    .val { font-size: 15.5px; font-weight: 650; font-variant-numeric: tabular-nums; }
+    .actions { display: flex; flex-direction: column; gap: 7px; }
+    button {
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      padding: 8px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      color: var(--fg);
+      background: var(--card);
+      font-family: inherit;
+    }
+    button:hover { opacity: 0.92; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary {
+      border-color: transparent;
+      color: var(--accent-fg);
+      background: var(--accent);
+    }
+    .footer-row {
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .link-btn {
+      width: auto;
+      border: none;
+      background: transparent;
+      padding: 2px 4px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--accent);
+    }
+    .link-btn:hover { text-decoration: underline; opacity: 1; }
+    .status {
+      margin-top: 6px;
+      font-size: 11px;
+      color: var(--muted);
+      text-align: center;
+      min-height: 14px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <svg viewBox="0 0 24 24" width="24" height="24" style="flex:none" aria-hidden="true">
+      <path d="M5.31 15.756c.172-3.75 1.883-5.999 2.549-6.739-3.26 2.058-5.425 5.658-6.358 8.308v1.12C1.501 21.513 4.226 24 7.59 24a6.59 6.59 0 002.2-.375c.353-.12.7-.248 1.039-.378.913-.899 1.65-1.91 2.243-2.992-4.877 2.431-7.974.072-7.763-4.5l.002.001z" fill="#1E37FC"/>
+      <path d="M22.57 10.283c-1.212-.901-4.109-2.404-7.397-2.8.295 3.792.093 8.766-2.1 12.773a12.782 12.782 0 01-2.244 2.992c3.764-1.448 6.746-3.457 8.596-5.219 2.82-2.683 3.353-5.178 3.361-6.66a2.737 2.737 0 00-.216-1.084v-.002z" fill="#37E1BE"/>
+      <path d="M14.303 1.867C12.955.7 11.248 0 9.39 0 7.532 0 5.883.677 4.545 1.807 2.791 3.29 1.627 5.557 1.5 8.125v9.201c.932-2.65 3.097-6.25 6.357-8.307.5-.318 1.025-.595 1.569-.829 1.883-.801 3.878-.932 5.746-.706-.222-2.83-.718-5.002-.87-5.617h.001z" fill="#A569FF"/>
+      <path d="M17.305 4.961a199.47 199.47 0 01-1.08-1.094c-.202-.213-.398-.419-.586-.622l-1.333-1.378c.151.615.648 2.786.869 5.617 3.288.395 6.185 1.898 7.396 2.8-1.306-1.275-3.475-3.487-5.266-5.323z" fill="#1E37FC"/>
+    </svg>
+    <div>
+      <div class="title-row">
+        <span class="title">豆包额度与上下文看板</span>
+        <span class="ver">v1.5.0</span>
+      </div>
+      <div class="sub" id="subtitle">正在连接当前豆包标签页…</div>
+    </div>
+  </div>
+
+  <div class="meta-bar" id="metaBar" hidden>
+    <div class="meta-line">
+      <span class="k">当前模型</span>
+      <span class="v" id="modelVal">--</span>
+    </div>
+    <div class="meta-line" id="quotaRow" hidden>
+      <span class="k">官方额度</span>
+      <span class="v good" id="quotaVal">--</span>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="label">当前对话上下文</div>
+      <div class="val" id="ctxVal">--</div>
+    </div>
+    <div class="card">
+      <div class="label">最近生成速率</div>
+      <div class="val" id="speedVal">--</div>
+    </div>
+    <div class="card">
+      <div class="label">今日互动轮次</div>
+      <div class="val" id="todayTurns">0 轮</div>
+    </div>
+    <div class="card">
+      <div class="label">今日估算 Token</div>
+      <div class="val" id="todayTokens">0</div>
+    </div>
+  </div>
+
+  <div class="actions">
+    <button class="primary" id="openDashboardBtn">打开额度与上下文看板</button>
+    <button id="openExportBtn">导出当前对话 (MD / HTML / PDF)</button>
+  </div>
+  <div class="footer-row">
+    <button class="link-btn" id="checkUpdateBtn" type="button">检查 GitHub 更新</button>
+    <button class="link-btn" id="openGithubBtn" type="button">GitHub 仓库 ↗</button>
+  </div>
+  <div class="status" id="statusMsg"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
