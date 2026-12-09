@@ -1,22 +1,21 @@
-# 豆包额度与上下文看板 (Doubao Context Viewer v2.0.0)
+# 豆包额度与上下文看板 (Doubao Context Viewer v2.1.0)
 
 GitHub 仓库：[https://github.com/z1251175960-cyber/doubao-context-viewer](https://github.com/z1251175960-cyber/doubao-context-viewer)
 
 参考 **Magpie** 与 `antigravity-context-viewer` 设计的**零外部依赖**豆包增强工具，同时支持 **豆包桌面端免改包 CDP 伴侣模式（Doubao.exe）** 与 **浏览器扩展模式（网页版 `doubao.com`）**。
 
-## 核心功能（v2.0.0）
+## 核心功能（v2.1.0）
 
-- **异步任务 / PPT 工作流稳态引擎与账本自愈（`HOOK_VERSION = 8`）**：
-  - 针对豆包工作模式 / Office Slides 长任务中频繁重连的 `/chat/async/chunk_stream` 异步子流，新增 `isAsyncPoll` 与 `msgId` 跟踪及全局 `turnHash` 幂等更新，彻底消除单轮长任务被重复记账、`waitStartMs` 残留导致假 `118s` 首字延迟以及空闲小窗（`doubao-launcher`）被背景流误触卡在「计算中」的问题。
-  - 自动过滤重新生成废弃分支（`regen_active === false` / `status === 2, 3`），确保上下文统计与 Markdown / HTML / PDF 导出仅保留当前有效对话分支；内置跨窗 `repairRev` 账本自愈机制，自动清洗历史重复轮次与异常延迟。
-- **自动上下文压缩检测（`自动压缩 ×N`）与逐轮官方遥测详情抽屉**：
-  - 在「本会话增长」Sparkline 上自动检测并标注豆包服务端触发的上下文自动压缩节点（如 `206.1K → 60.5K`），汇总释放 Token 规模。
-  - 「消息构成明细」支持点击 `详情` 原地展开逐轮官方遥测抽屉，直观查看该轮的官方上下文拆解（系统 / 消息 / 工具）、实际调用模型、首包延迟、工具步数、官方额度扣减及可一键复制的深度思考预览。
-  - 新增全局快捷键 **`Alt+D`** 随时呼出/收起看板，并在分屏（如 Office Slides 侧栏）及 `400×600` 窄窗下自适应切换紧凑悬浮胶囊。
-- **官方服务端精确上下文校准与 5 分类 200 格华夫图**：
-  - 直接读取豆包官方 `m.ext.context_window_usage`（`system_prompt` / `messages` / `skills` / `tools` / `total_window_size`）、`commerce_model_data_v1`、`commerce_usage_data_v1` 与 `tea_tags_time_cost`，完整解析全 16 类消息块，200 格华夫图精确呈现「系统·技能 / 用户提问 / 助手回复 / 思考推理 / 工具·代码·附件」。
-- **流光 Bento 多维统计看板与内存历史精确融合**：
-  - `◈ 总览趋势` / `◎ 模型与价值`（含官方实扣额度与 API 等价折算）/ `≡ 实时明细` 三视图架构，融合内存 `useMessageStore` 真实逐条遥测与全量 `DoubaoPC_*` IndexedDB 匿名去重历史；支持跨窗认证同步（`/api/sync-state`）、工作模式底栏 `tier-slim` 内嵌及 GitHub 一键热更新。
+- **悬浮胶囊智能水平避让与额度日均预算（`HOOK_VERSION = 9`）**：
+  - 修复分屏（如 Office Slides 侧栏）或回到底部按钮（`[data-testid="to-bottom-button"]`）出现时，上方悬浮胶囊无条件大幅上跳遮挡对话正文的问题；改为优先在输入框上方水平左移/右移避让，仅在极窄窗时才向上回退。
+  - 官方额度引擎新增**活动/限时额度池日均可用预算**（如 `日均可用 620/天`）与基于 `start_time ~ end_time` 的通用线性消耗节奏（`偏快 / 宽裕 / 节奏均衡`），同步呈现在看板「当前会话」额度卡与胶囊悬停 Quick-HUD。
+  - `main-world-hook.js` (`HOOK_VERSION = 9`) 升级历史会话模型归类：当早期或标准轮次缺少 `commerce_model_data_v1` 时，自动回溯 `model_item_key`、目录映射及同会话模型上下文，显著减少「豆包默认模型」兜底归类。
+- **按范围导出（全部 / 仅 AI / 仅代码块）与结构化 JSON 对话归档**：
+  - 「导出对话」页签新增内容范围筛选（`全部消息` / `仅 AI 回复` / `仅代码块`）与实时预估条数 / 代码块数 / Token 统计，并支持一键下载零隐私泄露（不导出任何会话/消息/账号 ID）的结构化 `.json` 对话文件。
+- **Windows 开机静默守护管理（免管理员权限）**：
+  - 新增 `node cli.js autostart [status|on|off]` 命令与守护进程 `/api/autostart` 本地认证接口，并在看板「设置」页签提供一键开关（写入当前用户 `HKCU\...\Run` -> 隐藏启动脚本 `.autostart.vbs`，默认保持系统原状态不主动开启）。
+- **异步工作流稳态引擎、自动压缩检测与逐轮官方遥测（v2.0.0 延续增强）**：
+  - 彻底消除 `/chat/async/chunk_stream` 重复记账、假首字延迟与小窗误触，自动过滤重新生成废弃分支并内置跨窗 `repairRev` 账本自愈；支持 Sparkline 自动上下文压缩标注、逐轮官方遥测详情抽屉、200 格官方精确华夫图、流光 Bento 三视图统计、全局快捷键 **`Alt+D`** 与 GitHub 一键热更新。
 
 ---
 
@@ -33,8 +32,9 @@ GitHub 仓库：[https://github.com/z1251175960-cyber/doubao-context-viewer](htt
 常用 CLI 命令：
 
 ```bash
-node cli.js check          # 检测环境与 CDP 状态
+node cli.js check          # 检测环境、CDP 与开机自启状态
 node cli.js inject         # 单次热注入/刷新运行中的豆包窗口
+node cli.js autostart status # 查看/开关 Windows 开机静默自启 (status|on|off)
 node cli.js check-update   # 检查 GitHub 最新版本与提交状态
 node cli.js update         # 一键拉取 GitHub 最新版并热更新豆包窗口
 node cli.js stop           # 停止后台守护进程

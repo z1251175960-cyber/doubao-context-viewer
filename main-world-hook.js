@@ -1,5 +1,5 @@
 (() => {
-  const HOOK_VERSION = 8;
+  const HOOK_VERSION = 9;
   if (window.__DBCV_MAIN_HOOK_VER__ === HOOK_VERSION) return;
   window.__DBCV_MAIN_HOOK_VER__ = HOOK_VERSION;
   window.__DBCV_MAIN_HOOKED__ = true;
@@ -501,7 +501,51 @@
     return `${y}-${m}-${day}`;
   }
 
-  function extractOfficialTurnExt(m) {
+  const HOOK_BUILTIN_MODEL_MAP = {
+    '0': '豆包 · 快速',
+    '3': '豆包 · 专家',
+    '4': '豆包 2.1 Turbo',
+    '5': '豆包 2.1 Pro',
+    '9': '豆包 · 工作自动',
+    'seed-lite-7b': '豆包 2.1 Lite',
+  };
+  const HOOK_BARE_TIERS = new Set(['专家', '快速', '极速', '自动', '标准', '深入研究', '深度思考']);
+
+  function resolveHookModelKey(rawKey, catalog = null) {
+    const k = String(rawKey || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    if (!k) return '';
+    if (Array.isArray(catalog)) {
+      const hit = catalog.find((c) => c && String(c.key) === k);
+      if (hit) {
+        const name = String(hit.selectedName || hit.name || '').trim();
+        if (name) {
+          if (HOOK_BARE_TIERS.has(name)) return HOOK_BUILTIN_MODEL_MAP[k] || `豆包 · ${name}`;
+          return name.slice(0, 48);
+        }
+      }
+    }
+    if (HOOK_BUILTIN_MODEL_MAP[k]) return HOOK_BUILTIN_MODEL_MAP[k];
+    if (HOOK_BARE_TIERS.has(k)) return `豆包 · ${k}`;
+    const cleaned = k.replace(/^person[-_]/i, '').replace(/[-_]\d{6,8}$/, '');
+    const providers = [
+      [/^deepseek[-_]?v?(\d+(?:[-_.]\d+)?)(?:[-_](flash|pro|max|lite|turbo|r\d+))?/i, (m) => `DeepSeek V${m[1].replace(/[-_]/g, '.')}${m[2] ? ` ${m[2][0].toUpperCase()}${m[2].slice(1)}` : ''}`],
+      [/^kimi[-_]?k?(\d+(?:[-_.]\d+)?)(?:[-_](flash|pro|max|lite|turbo))?/i, (m) => `Kimi K${m[1].replace(/[-_]/g, '.')}${m[2] ? ` ${m[2][0].toUpperCase()}${m[2].slice(1)}` : ''}`],
+      [/^mimo[-_]?v?(\d+(?:[-_.]\d+)?)(?:[-_](flash|pro|max|lite|turbo))?/i, (m) => `MiMo V${m[1].replace(/[-_]/g, '.')}${m[2] ? ` ${m[2][0].toUpperCase()}${m[2].slice(1)}` : ''}`],
+      [/^qwen[-_]?(\d+(?:[-_.]\d+)?)(?:[-_](max|plus|turbo|flash|coder))?/i, (m) => `Qwen ${m[1].replace(/[-_]/g, '.')}${m[2] ? ` ${m[2][0].toUpperCase()}${m[2].slice(1)}` : ''}`],
+      [/^glm[-_]?(\d+(?:[-_.]\d+)?)(?:[-_](flash|pro|air|plus))?/i, (m) => `GLM ${m[1].replace(/[-_]/g, '.')}${m[2] ? ` ${m[2][0].toUpperCase()}${m[2].slice(1)}` : ''}`],
+      [/^(claude|gpt|gemini)[-_\s]?([\w.-]+)/i, (m) => `${m[1].toUpperCase() === 'GPT' ? 'GPT' : m[1][0].toUpperCase() + m[1].slice(1).toLowerCase()} ${m[2]}`],
+    ];
+    for (const [re, fmt] of providers) {
+      const m = cleaned.match(re);
+      if (m) return fmt(m).trim().slice(0, 48);
+    }
+    if (!/^\d+$/.test(k) && /[\u4e00-\u9fff]|deepseek|kimi|qwen|glm|mimo|doubao|seed/i.test(k)) {
+      return k.slice(0, 48);
+    }
+    return '';
+  }
+
+  function extractOfficialTurnExt(m, catalog = null) {
     const out = {
       officialCtx: null,
       officialModel: '',
@@ -550,6 +594,11 @@
       if (rawName) {
         out.officialModel = rawName.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 48);
       }
+    }
+    if (!out.officialModel) {
+      const fallbackRaw = ext.model_item_key || ext.bot_model_name || ext.model_name || m?.model_item_key || '';
+      const resolved = resolveHookModelKey(fallbackRaw, catalog || passiveCache.catalog);
+      if (resolved) out.officialModel = resolved;
     }
 
     const qu = parseSafeJson(ext.commerce_usage_data_v1);
@@ -781,12 +830,13 @@
     );
     if (!msgs.length) return null;
 
+    const catalog = readModelStateFromReq(req)?.catalog || passiveCache.catalog || [];
     const turns = [];
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
       if (isInactiveOrDiscardedMessage(m)) continue;
       const summary = extractMessageBlocksSummary(m);
-      const official = extractOfficialTurnExt(m);
+      const official = extractOfficialTurnExt(m, catalog);
       if (!summary.answerText && !summary.thinkingText && summary.toolTokens <= 0 && !official.officialCtx) {
         continue;
       }
@@ -823,6 +873,7 @@
     ]);
     if (!cids.size) return null;
 
+    const catalog = readModelStateFromReq(req)?.catalog || passiveCache.catalog || [];
     const daily = {};
     const convHashes = [];
     const nowMaxMs = Date.now() + 86400000;
@@ -834,14 +885,30 @@
         ...(st.localMessageMap?.[cid] || {}),
         ...(st.messageMap?.[cid] || {}),
       };
-      const msgs = Object.values(mergedMap);
+      const msgs = Object.values(mergedMap).sort(
+        (a, b) =>
+          Number(a?.index || 0) - Number(b?.index || 0) ||
+          Number(a?.create_time || 0) - Number(b?.create_time || 0)
+      );
       if (!msgs.length) continue;
+
+      let convModelHint = '';
+      for (let i = 0; i < msgs.length; i++) {
+        const m = msgs[i];
+        if (isInactiveOrDiscardedMessage(m)) continue;
+        const pre = extractOfficialTurnExt(m, catalog);
+        if (pre.officialModel) {
+          convModelHint = pre.officialModel;
+          break;
+        }
+      }
 
       let convHasValidTurn = false;
       for (let i = 0; i < msgs.length; i++) {
         const m = msgs[i];
         if (isInactiveOrDiscardedMessage(m) || Number(m.user_type) === 1) continue;
-        const official = extractOfficialTurnExt(m);
+        const official = extractOfficialTurnExt(m, catalog);
+        if (official.officialModel) convModelHint = official.officialModel;
         if (!official.createTimeMs || official.createTimeMs < 1.6e12 || official.createTimeMs > nowMaxMs) {
           continue;
         }
@@ -857,7 +924,7 @@
 
         const dayKey = formatLocalDateKey(official.createTimeMs);
         const hourKey = String(new Date(official.createTimeMs).getHours());
-        const modelName = official.officialModel || '豆包默认模型';
+        const modelName = official.officialModel || convModelHint || '豆包默认模型';
         const qCost = official.officialQuota && !official.officialQuota.free ? Number(official.officialQuota.cost || 0) : 0;
 
         const dEntry = daily[dayKey] || {

@@ -10,6 +10,9 @@ const { spawn, spawnSync } = require('node:child_process');
 const ROOT_DIR = __dirname;
 const PID_FILE = path.join(ROOT_DIR, '.watch.pid');
 const SYNC_STATE_FILE = path.join(ROOT_DIR, '.sync-state.json');
+const AUTOSTART_VBS_FILE = path.join(ROOT_DIR, '.autostart.vbs');
+const AUTOSTART_REG_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+const AUTOSTART_REG_NAME = 'DoubaoContextViewer';
 const DEFAULT_PORT = 9229;
 const POLL_INTERVAL_MS = 2500;
 const CONTROL_PORT_START = 19230;
@@ -32,6 +35,7 @@ let updatingLock = false;
 function parseArgs(argv) {
   const args = argv.slice(2);
   let cmd = null;
+  let subcmd = null;
   let port = DEFAULT_PORT;
   let relaunch = false;
   let focus = false;
@@ -48,11 +52,12 @@ function parseArgs(argv) {
       i++;
     } else if (a === '--help' || a === '-h') {
       cmd = 'help';
-    } else if (!a.startsWith('-') && !cmd) {
-      cmd = a;
+    } else if (!a.startsWith('-')) {
+      if (!cmd) cmd = a;
+      else if (!subcmd) subcmd = a;
     }
   }
-  return { cmd: cmd || 'help', port, relaunch, focus };
+  return { cmd: cmd || 'help', subcmd: subcmd || '', port, relaunch, focus };
 }
 
 function printHelp() {
@@ -65,6 +70,7 @@ function printHelp() {
   node cli.js stop                                停止后台守护进程
   node cli.js inject [--port 9229]                单次热注入/刷新运行中的豆包窗口
   node cli.js watch [--port 9229]                 前台持续监听并挂载看板（含本地更新服务）
+  node cli.js autostart [status|on|off]           管理开机自动启动后台静默守护 (Windows 当前用户注册表)
   node cli.js check-update                        检查 GitHub 仓库与最新 Release 版本
   node cli.js update [--port 9229]                从 GitHub 拉取最新版并热更新运行中的豆包窗口
 `);
@@ -225,6 +231,7 @@ async function downloadRawFallback(ref) {
     'popup.js',
     'README.md',
     'cli.js',
+    'test-self.mjs',
   ];
   const downloaded = [];
   for (const rel of coreFiles) {
@@ -237,7 +244,7 @@ async function downloadRawFallback(ref) {
     const text = await res.text();
     const tmpPath = path.join(ROOT_DIR, `${rel}.dbcv-tmp`);
     fs.writeFileSync(tmpPath, text, 'utf8');
-    if (rel.endsWith('.js')) {
+    if (rel.endsWith('.js') || rel.endsWith('.mjs')) {
       const chk = spawnSync(process.execPath, ['--check', tmpPath], {
         encoding: 'utf8',
         timeout: 4000,
@@ -615,6 +622,77 @@ function stopDaemonIfRunning() {
   return { pid, stopped };
 }
 
+function getAutostartStatus() {
+  if (process.platform !== 'win32') {
+    return { ok: true, supported: false, enabled: false };
+  }
+  try {
+    const r = spawnSync('reg.exe', ['query', AUTOSTART_REG_KEY, '/v', AUTOSTART_REG_NAME], {
+      encoding: 'utf8',
+      timeout: 3000,
+      windowsHide: true,
+    });
+    const out = String(r.stdout || '');
+    const enabled =
+      r.status === 0 &&
+      out.toLowerCase().includes('.autostart.vbs') &&
+      fs.existsSync(AUTOSTART_VBS_FILE);
+    return { ok: true, supported: true, enabled };
+  } catch (err) {
+    return { ok: false, supported: true, enabled: false, error: String(err?.message || err) };
+  }
+}
+
+function setAutostartEnabled(enabled, port = DEFAULT_PORT) {
+  if (process.platform !== 'win32') {
+    return { ok: false, supported: false, enabled: false, error: 'unsupported_platform' };
+  }
+  const safePort = Number.isInteger(port) && port > 0 && port < 65536 ? port : DEFAULT_PORT;
+  if (enabled) {
+    try {
+      const escVbs = (s) => String(s || '').replace(/"/g, '""');
+      const vbs = [
+        'Set WshShell = CreateObject("WScript.Shell")',
+        `WshShell.CurrentDirectory = "${escVbs(ROOT_DIR)}"`,
+        `WshShell.Run """${escVbs(process.execPath)}"" ""${escVbs(__filename)}"" start-daemon --relaunch --port ${safePort}", 0, False`,
+        '',
+      ].join('\r\n');
+      fs.writeFileSync(AUTOSTART_VBS_FILE, vbs, 'utf8');
+      const cmdVal = `wscript.exe //B //NoLogo "${AUTOSTART_VBS_FILE}"`;
+      const r = spawnSync(
+        'reg.exe',
+        ['add', AUTOSTART_REG_KEY, '/v', AUTOSTART_REG_NAME, '/t', 'REG_SZ', '/d', cmdVal, '/f'],
+        { encoding: 'utf8', timeout: 4000, windowsHide: true }
+      );
+      if (r.status !== 0) {
+        return {
+          ok: false,
+          supported: true,
+          enabled: false,
+          error: String(r.stderr || r.stdout || 'reg add failed').trim(),
+        };
+      }
+      return getAutostartStatus();
+    } catch (err) {
+      return { ok: false, supported: true, enabled: false, error: String(err?.message || err) };
+    }
+  }
+
+  try {
+    spawnSync('reg.exe', ['delete', AUTOSTART_REG_KEY, '/v', AUTOSTART_REG_NAME, '/f'], {
+      encoding: 'utf8',
+      timeout: 4000,
+      windowsHide: true,
+    });
+    if (fs.existsSync(AUTOSTART_VBS_FILE)) {
+      fs.unlinkSync(AUTOSTART_VBS_FILE);
+    }
+    return getAutostartStatus();
+  } catch (err) {
+    return { ok: false, supported: true, enabled: false, error: String(err?.message || err) };
+  }
+}
+
 async function runCheck(port) {
   const exe = resolveDoubaoExecutable();
   const userDataDir = resolveUserDataDir();
@@ -623,6 +701,7 @@ async function runCheck(port) {
   const cdpReady = await isCdpAlive(port);
   const daemonPid = readDaemonPid();
   const daemonAlive = daemonPid ? isPidAlive(daemonPid) : false;
+  const autoSt = getAutostartStatus();
 
   console.log('豆包额度与上下文看板 (Doubao Context Viewer) 环境检测:');
   console.log(`  - 当前版本:       v${readLocalVersion()} (${GITHUB_REPO})`);
@@ -632,6 +711,7 @@ async function runCheck(port) {
   console.log(`  - 运行中豆包进程: ${procs.length} 个 (含调试参数: ${hasDebugFlag ? '是' : '否'})`);
   console.log(`  - CDP 端口 (${port}): ${cdpReady ? '已就绪' : '未开启'}`);
   console.log(`  - 后台守护进程:   ${daemonAlive ? `运行中 (PID ${daemonPid})` : '未运行'}`);
+  console.log(`  - 开机自动守护:   ${autoSt.supported ? (autoSt.enabled ? '已开启 (HKCU\\...\\Run)' : '未开启') : '当前系统不支持'}`);
 }
 
 function stopRunningDoubao() {
@@ -1026,6 +1106,19 @@ async function startControlServer(cdpPort) {
         res.end(JSON.stringify({ ok: true, ...merged }));
         return;
       }
+      if (req.method === 'GET' && urlPath === '/api/autostart') {
+        const st = getAutostartStatus();
+        res.writeHead(st.ok ? 200 : 500, headers);
+        res.end(JSON.stringify(st));
+        return;
+      }
+      if (req.method === 'POST' && urlPath === '/api/autostart') {
+        const body = await readJsonBody(req);
+        const st = setAutostartEnabled(Boolean(body?.enabled), cdpPort);
+        res.writeHead(st.ok ? 200 : 500, headers);
+        res.end(JSON.stringify(st));
+        return;
+      }
       if (req.method === 'POST' && urlPath === '/api/open-url') {
         const body = await readJsonBody(req);
         const opened = openAllowlistedGithubUrl(body?.url || GITHUB_REPO_URL);
@@ -1160,8 +1253,36 @@ async function runUpdateCli(port) {
   }
 }
 
+function runAutostartCli(subcmd, port) {
+  const action = String(subcmd || 'status').toLowerCase();
+  if (action === 'on' || action === 'enable') {
+    const st = setAutostartEnabled(true, port);
+    if (!st.ok) {
+      console.error(`[开机自启设置失败] ${st.error || '未知错误'}`);
+      process.exit(1);
+    }
+    console.log('[开机自启] 已开启 Windows 当前用户开机静默守护 (HKCU\\...\\Run -> .autostart.vbs)。');
+    return;
+  }
+  if (action === 'off' || action === 'disable') {
+    const st = setAutostartEnabled(false, port);
+    if (!st.ok) {
+      console.error(`[开机自启关闭失败] ${st.error || '未知错误'}`);
+      process.exit(1);
+    }
+    console.log('[开机自启] 已关闭并清理 Windows 开机启动项。');
+    return;
+  }
+  const st = getAutostartStatus();
+  if (!st.supported) {
+    console.log('[开机自启] 当前操作系统暂不支持 Windows 注册表自启管理。');
+  } else {
+    console.log(`[开机自启] 当前状态: ${st.enabled ? '已开启 (HKCU\\...\\Run)' : '未开启'}`);
+  }
+}
+
 (async () => {
-  const { cmd, port, relaunch, focus } = parseArgs(process.argv);
+  const { cmd, subcmd, port, relaunch, focus } = parseArgs(process.argv);
   if (cmd === 'check' || cmd === 'status') {
     await runCheck(port);
   } else if (cmd === 'watch') {
@@ -1173,6 +1294,8 @@ async function runUpdateCli(port) {
   } else if (cmd === 'stop') {
     const res = stopDaemonIfRunning();
     console.log(res.stopped ? `已停止后台守护进程 (PID ${res.pid})` : '当前没有运行中的后台守护进程。');
+  } else if (cmd === 'autostart') {
+    runAutostartCli(subcmd, port);
   } else if (cmd === 'check-update') {
     await runCheckUpdateCli();
   } else if (cmd === 'update') {
