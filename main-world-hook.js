@@ -1,5 +1,5 @@
 (() => {
-  const HOOK_VERSION = 6;
+  const HOOK_VERSION = 8;
   if (window.__DBCV_MAIN_HOOK_VER__ === HOOK_VERSION) return;
   window.__DBCV_MAIN_HOOK_VER__ = HOOK_VERSION;
   window.__DBCV_MAIN_HOOKED__ = true;
@@ -574,7 +574,7 @@
     const tc = parseSafeJson(ext.tea_tags_time_cost);
     if (tc && typeof tc === 'object') {
       const fpMs = Number(tc.first_packet_cost_time);
-      if (Number.isFinite(fpMs) && fpMs > 0 && fpMs < 120000) {
+      if (Number.isFinite(fpMs) && fpMs >= 50 && fpMs <= 30000) {
         out.officialTtftSec = Number((fpMs / 1000).toFixed(2));
       }
     }
@@ -735,6 +735,14 @@
     };
   }
 
+  function isInactiveOrDiscardedMessage(m) {
+    if (!m || typeof m !== 'object') return true;
+    const status = Number(m.status);
+    if (m.is_regen === true && (m.regen_active === false || status === 2)) return true;
+    if (status === 3) return true;
+    return false;
+  }
+
   function readConversationFromStore(req) {
     const msgStore = getUseMessageStore(req);
     if (!msgStore?.getState) return null;
@@ -776,7 +784,7 @@
     const turns = [];
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
-      if (!m || typeof m !== 'object') continue;
+      if (isInactiveOrDiscardedMessage(m)) continue;
       const summary = extractMessageBlocksSummary(m);
       const official = extractOfficialTurnExt(m);
       if (!summary.answerText && !summary.thinkingText && summary.toolTokens <= 0 && !official.officialCtx) {
@@ -786,6 +794,7 @@
       turns.push({
         role: summary.role,
         domId: String(m.message_id || m.local_message_id || '').slice(0, 48),
+        isFinished: m.ext?.is_finish === '1' || Number(m.status) === 1,
         text: summary.answerText,
         thinkingText: summary.thinkingText,
         toolChars: summary.toolChars,
@@ -831,7 +840,7 @@
       let convHasValidTurn = false;
       for (let i = 0; i < msgs.length; i++) {
         const m = msgs[i];
-        if (!m || typeof m !== 'object' || Number(m.user_type) === 1) continue;
+        if (isInactiveOrDiscardedMessage(m) || Number(m.user_type) === 1) continue;
         const official = extractOfficialTurnExt(m);
         if (!official.createTimeMs || official.createTimeMs < 1.6e12 || official.createTimeMs > nowMaxMs) {
           continue;
@@ -1132,13 +1141,20 @@
   }
 
   function createSseStreamTracker(streamId, reqStart, url) {
+    const isAsyncPoll = /\/chat\/async\/chunk_stream/i.test(String(url || ''));
     let buffer = '';
     let currentEvent = '';
     let firstEmitted = false;
     let lastChunkKind = 'answer';
     let lastToolEmitMs = 0;
+    let activeMsgId = '';
     const snapshotLens = new Map();
     const TOOL_BLOCK_TYPES = new Set([10019, 10024, 10025, 10006, 10068, 10083]);
+
+    const rememberMsgId = (rawId) => {
+      const s = String(rawId || '').trim();
+      if (s && s !== 'm') activeMsgId = s.slice(0, 48);
+    };
 
     const extractBlocksDelta = (msgId, blocks, isAppendPatch) => {
       let answerDelta = '';
@@ -1201,12 +1217,12 @@
         return;
       }
       if (eventName === 'FETCH_STREAM') {
-        emitSse({ type: 'handoff', streamId, ts: now });
+        emitSse({ type: 'handoff', streamId, ts: now, isAsyncPoll, msgId: activeMsgId });
         return;
       }
       if (eventName === 'SSE_REPLY_END') {
         if (Number(parsed?.end_type) === 3) {
-          emitSse({ type: 'reply-end', streamId, ts: now });
+          emitSse({ type: 'reply-end', streamId, ts: now, isAsyncPoll, msgId: activeMsgId });
         }
         return;
       }
@@ -1219,6 +1235,7 @@
         if (eventName === 'STREAM_MSG_NOTIFY') {
           if (parsed.meta?.user_type === 1) return;
           const mid = String(parsed.meta?.message_id || 'm');
+          rememberMsgId(parsed.meta?.message_id);
           const blks = parsed.content?.content_blocks_v2 || parsed.content?.content_block;
           const d = extractBlocksDelta(mid, blks, false);
           answerDelta += d.answerDelta;
@@ -1227,6 +1244,7 @@
         } else if (eventName === 'FULL_MSG_NOTIFY') {
           if (parsed.message?.user_type === 1) return;
           const mid = String(parsed.message?.message_id || 'm');
+          rememberMsgId(parsed.message?.message_id);
           const blks = parsed.message?.content_blocks_v2 || parsed.message?.content_block;
           const d = extractBlocksDelta(mid, blks, false);
           answerDelta += d.answerDelta;
@@ -1236,6 +1254,7 @@
           for (const snap of parsed.message_snapshots || []) {
             if (snap?.meta?.user_type === 1) continue;
             const mid = String(snap?.meta?.message_id || 'm');
+            rememberMsgId(snap?.meta?.message_id);
             const blks = snap?.content?.content_blocks_v2 || snap?.content?.content_block;
             const d = extractBlocksDelta(mid, blks, false);
             answerDelta += d.answerDelta;
@@ -1244,6 +1263,7 @@
           }
         } else if (eventName === 'STREAM_CHUNK') {
           const mid = String(parsed.message_id || 'm');
+          rememberMsgId(parsed.message_id);
           for (const op of parsed.patch_op || []) {
             const blocks = op?.patch_value?.content_blocks_v2 || op?.patch_value?.content_block;
             if (!Array.isArray(blocks)) continue;
@@ -1273,17 +1293,17 @@
 
       if (!firstEmitted && (answerDelta.length > 0 || thinkingDelta.length > 0)) {
         firstEmitted = true;
-        emitSse({ type: 'first-token', streamId, ts: now, reqStart });
+        emitSse({ type: 'first-token', streamId, ts: now, reqStart, isAsyncPoll, msgId: activeMsgId });
       }
       if (thinkingDelta.length > 0) {
-        emitSse({ type: 'delta', streamId, ts: now, text: thinkingDelta, kind: 'thinking' });
+        emitSse({ type: 'delta', streamId, ts: now, text: thinkingDelta, kind: 'thinking', isAsyncPoll, msgId: activeMsgId });
       }
       if (answerDelta.length > 0) {
-        emitSse({ type: 'delta', streamId, ts: now, text: answerDelta, kind: 'answer' });
+        emitSse({ type: 'delta', streamId, ts: now, text: answerDelta, kind: 'answer', isAsyncPoll, msgId: activeMsgId });
       }
       if (sawTool && answerDelta.length === 0 && thinkingDelta.length === 0 && now - lastToolEmitMs >= 250) {
         lastToolEmitMs = now;
-        emitSse({ type: 'tool-activity', streamId, ts: now, reqStart });
+        emitSse({ type: 'tool-activity', streamId, ts: now, reqStart, isAsyncPoll, msgId: activeMsgId });
       }
     };
 
@@ -1313,7 +1333,7 @@
       }
     };
 
-    return { feed, flush, url };
+    return { feed, flush, url, isAsyncPoll, getMsgId: () => activeMsgId };
   }
 
   // 1. Preserve original fetch and wrap cleanly without double-wrapping
@@ -1356,7 +1376,7 @@
           const clone = res.clone();
           const streamId = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
           const tracker = createSseStreamTracker(streamId, reqStart, url);
-          emitSse({ type: 'start', streamId, ts: reqStart, url });
+          emitSse({ type: 'start', streamId, ts: reqStart, url, isAsyncPoll: tracker.isAsyncPoll });
 
           (async () => {
             const reader = clone.body.getReader();
@@ -1374,10 +1394,19 @@
                 type: 'error',
                 streamId,
                 ts: performance.now(),
+                isAsyncPoll: tracker.isAsyncPoll,
+                msgId: tracker.getMsgId(),
                 message: String(err?.message || err),
               });
             } finally {
-              emitSse({ type: 'end', streamId, ts: performance.now(), reqStart });
+              emitSse({
+                type: 'end',
+                streamId,
+                ts: performance.now(),
+                reqStart,
+                isAsyncPoll: tracker.isAsyncPoll,
+                msgId: tracker.getMsgId(),
+              });
             }
           })();
         }
@@ -1446,7 +1475,7 @@
             }
             if (!startEmitted) {
               startEmitted = true;
-              emitSse({ type: 'start', streamId, ts: reqStart, url });
+              emitSse({ type: 'start', streamId, ts: reqStart, url, isAsyncPoll: tracker.isAsyncPoll });
             }
             if (this.readyState < 3) return;
             if (this.responseType && this.responseType !== '' && this.responseType !== 'text') return;
@@ -1463,7 +1492,14 @@
           if (isSseConfirmed && startEmitted && !endEmitted) {
             endEmitted = true;
             tracker.flush(performance.now());
-            emitSse({ type: 'end', streamId, ts: performance.now(), reqStart });
+            emitSse({
+              type: 'end',
+              streamId,
+              ts: performance.now(),
+              reqStart,
+              isAsyncPoll: tracker.isAsyncPoll,
+              msgId: tracker.getMsgId(),
+            });
           }
         };
 

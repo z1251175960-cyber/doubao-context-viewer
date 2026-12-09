@@ -771,8 +771,9 @@ async function injectAllTargetsOnce(port, bringToFront = false, daemonInfo = nul
   return injectedCount;
 }
 
-function makeEmptyLedger() {
+function makeEmptyLedger(repairRev = 0) {
   return {
+    repairRev,
     daily: {},
     models: {},
     recent: [],
@@ -822,91 +823,109 @@ function mergeSyncState(current, incoming) {
 
   if (incoming && typeof incoming === 'object') {
     if (incoming.clearLedger === true) {
-      next.ledger = makeEmptyLedger();
+      next.ledger = makeEmptyLedger(3);
       next.ledgerClearedAt = Date.now();
     } else if (
       incoming.ledger &&
       typeof incoming.ledger === 'object' &&
       (!next.ledgerClearedAt || Number(incoming.ledgerUpdatedAt || Date.now()) >= next.ledgerClearedAt)
     ) {
-      const incDaily = incoming.ledger.daily || {};
-      const mergedDaily = { ...(next.ledger.daily || {}) };
-      for (const [dk, st] of Object.entries(incDaily)) {
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(dk) || !st || typeof st !== 'object') continue;
-        const cur = mergedDaily[dk];
-        const incTok = Number(st.tokens || 0);
-        const curTok = Number(cur?.tokens || 0);
-        const incTr = Number(st.turns || 0);
-        const curTr = Number(cur?.turns || 0);
-        if (!cur || incTok > curTok || (incTok === curTok && incTr > curTr)) {
-          mergedDaily[dk] = st;
-        }
-      }
+      const curRev = Number(next.ledger?.repairRev || 0);
+      const incRev = Number(incoming.ledger?.repairRev || 0);
 
-      // Recompute aggregate totals & models from mergedDaily
-      let totalTurns = 0;
-      let totalTokens = 0;
-      let totalChars = 0;
-      let tpsSum = 0;
-      let tpsCount = 0;
-      let peakTps = 0;
-      let ttftSum = 0;
-      let ttftCount = 0;
-      const mergedModels = {};
-      for (const st of Object.values(mergedDaily)) {
-        totalTurns += Number(st.turns || 0);
-        totalTokens += Number(st.tokens || 0);
-        totalChars += Number(st.chars || 0);
-        tpsSum += Number(st.tpsSum || 0);
-        tpsCount += Number(st.tpsCount || 0);
-        peakTps = Math.max(peakTps, Number(st.peakTps || 0));
-        ttftSum += Number(st.ttftSum || 0);
-        ttftCount += Number(st.ttftCount || 0);
-        if (st.models && typeof st.models === 'object') {
-          for (const [mn, mv] of Object.entries(st.models)) {
-            const acc = mergedModels[mn] || {
-              turns: 0,
-              tokens: 0,
-              chars: 0,
-              tpsSum: 0,
-              tpsCount: 0,
-              ttftSum: 0,
-              ttftCount: 0,
-            };
-            acc.turns += Number(mv.turns || 0);
-            acc.tokens += Number(mv.tokens || 0);
-            acc.chars += Number(mv.chars || 0);
-            acc.tpsSum += Number(mv.tpsSum || 0);
-            acc.tpsCount += Number(mv.tpsCount || 0);
-            acc.ttftSum += Number(mv.ttftSum || 0);
-            acc.ttftCount += Number(mv.ttftCount || 0);
-            mergedModels[mn] = acc;
+      if (incRev >= curRev) {
+        const incDaily = incoming.ledger.daily || {};
+        const mergedDaily = incRev > curRev ? {} : { ...(next.ledger.daily || {}) };
+        for (const [dk, st] of Object.entries(incDaily)) {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(dk) || !st || typeof st !== 'object') continue;
+          const cur = mergedDaily[dk];
+          const incTok = Number(st.tokens || 0);
+          const curTok = Number(cur?.tokens || 0);
+          const incTr = Number(st.turns || 0);
+          const curTr = Number(cur?.turns || 0);
+          if (incRev > curRev || !cur || incTok > curTok || (incTok === curTok && incTr > curTr)) {
+            mergedDaily[dk] = st;
           }
         }
-      }
 
-      // Merge recent turns deduplicated by ts
-      const recentMap = new Map();
-      for (const r of [...(next.ledger.recent || []), ...(incoming.ledger.recent || [])]) {
-        if (r && Number.isFinite(Number(r.ts))) recentMap.set(Number(r.ts), r);
-      }
-      const mergedRecent = Array.from(recentMap.values())
-        .sort((a, b) => Number(b.ts) - Number(a.ts))
-        .slice(0, 60);
+        // Recompute aggregate totals & models from mergedDaily
+        let totalTurns = 0;
+        let totalTokens = 0;
+        let totalChars = 0;
+        let tpsSum = 0;
+        let tpsCount = 0;
+        let peakTps = 0;
+        let ttftSum = 0;
+        let ttftCount = 0;
+        const mergedModels = {};
+        for (const st of Object.values(mergedDaily)) {
+          totalTurns += Number(st.turns || 0);
+          totalTokens += Number(st.tokens || 0);
+          totalChars += Number(st.chars || 0);
+          tpsSum += Number(st.tpsSum || 0);
+          tpsCount += Number(st.tpsCount || 0);
+          peakTps = Math.max(peakTps, Number(st.peakTps || 0));
+          ttftSum += Number(st.ttftSum || 0);
+          ttftCount += Number(st.ttftCount || 0);
+          if (st.models && typeof st.models === 'object') {
+            for (const [mn, mv] of Object.entries(st.models)) {
+              const acc = mergedModels[mn] || {
+                turns: 0,
+                tokens: 0,
+                chars: 0,
+                quotaCost: 0,
+                tpsSum: 0,
+                tpsCount: 0,
+                ttftSum: 0,
+                ttftCount: 0,
+              };
+              acc.turns += Number(mv.turns || 0);
+              acc.tokens += Number(mv.tokens || 0);
+              acc.chars += Number(mv.chars || 0);
+              acc.quotaCost = Number(((acc.quotaCost || 0) + Number(mv.quotaCost || 0)).toFixed(2));
+              acc.tpsSum += Number(mv.tpsSum || 0);
+              acc.tpsCount += Number(mv.tpsCount || 0);
+              acc.ttftSum += Number(mv.ttftSum || 0);
+              acc.ttftCount += Number(mv.ttftCount || 0);
+              mergedModels[mn] = acc;
+            }
+          }
+        }
 
-      next.ledger = {
-        daily: mergedDaily,
-        models: mergedModels,
-        recent: mergedRecent,
-        totalTurns,
-        totalTokens,
-        totalChars,
-        tpsSum,
-        tpsCount,
-        peakTps,
-        ttftSum,
-        ttftCount,
-      };
+        // Merge recent turns deduplicated by turn hash or ts (replace cleanly on repairRev upgrade)
+        const recentMap = new Map();
+        const recentPool =
+          incRev > curRev
+            ? [...(incoming.ledger.recent || [])]
+            : [...(next.ledger.recent || []), ...(incoming.ledger.recent || [])];
+        for (const r of recentPool) {
+          if (r && Number.isFinite(Number(r.ts))) {
+            const rk = r.h ? `h:${r.h}` : `t:${Number(r.ts)}`;
+            const prev = recentMap.get(rk);
+            if (!prev || Number(r.tokens || 0) >= Number(prev.tokens || 0)) {
+              recentMap.set(rk, r);
+            }
+          }
+        }
+        const mergedRecent = Array.from(recentMap.values())
+          .sort((a, b) => Number(b.ts) - Number(a.ts))
+          .slice(0, 60);
+
+        next.ledger = {
+          repairRev: Math.max(curRev, incRev),
+          daily: mergedDaily,
+          models: mergedModels,
+          recent: mergedRecent,
+          totalTurns,
+          totalTokens,
+          totalChars,
+          tpsSum,
+          tpsCount,
+          peakTps,
+          ttftSum,
+          ttftCount,
+        };
+      }
     }
 
     if (incoming.settings && typeof incoming.settings === 'object') {

@@ -11,13 +11,13 @@ const require = createRequire(import.meta.url);
 const manifestPath = path.join(__dirname, 'manifest.json');
 const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 assert.equal(manifest.manifest_version, 3);
-assert.equal(manifest.version, '1.9.0');
+assert.equal(manifest.version, '2.0.0');
 assert.ok(manifest.name.includes('豆包'));
 assert.ok(manifest.homepage_url.includes('z1251175960-cyber/doubao-context-viewer'));
 
 const pkgPath = path.join(__dirname, 'package.json');
 const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-assert.equal(pkg.version, '1.9.0');
+assert.equal(pkg.version, '2.0.0');
 
 const fileRefs = new Set([
   manifest.action?.default_popup,
@@ -45,7 +45,7 @@ for (const size of [16, 48, 128]) {
 
 // 3. Test real content.js pure helpers (semver, tokenizer, cleaner, Magpie quota/waffle/headroom, exporters)
 const helpers = require('./content.js');
-assert.equal(helpers.VERSION, '1.9.0');
+assert.equal(helpers.VERSION, '2.0.0');
 assert.equal(helpers.GITHUB_REPO, 'z1251175960-cyber/doubao-context-viewer');
 assert.equal(helpers.DEFAULT_SETTINGS.contextBudget, 'auto');
 assert.equal(helpers.DEFAULT_SETTINGS.quotaDisplayMode, 'left');
@@ -276,6 +276,76 @@ assert.equal(helpers.cleanMessageText(null), '');
   assert.notEqual(helpers.fnv1aHex('conv_12345'), helpers.fnv1aHex('conv_12346'));
 }
 
+// 3e-3. Test v2.0.0 detectContextCompactions & repairLedgerAnomalies
+{
+  const comps = helpers.detectContextCompactions([
+    { idx: 1, tokens: 119109 },
+    { idx: 3, tokens: 206135 },
+    { idx: 5, tokens: 60467 },
+    { idx: 7, tokens: 110626 },
+  ]);
+  assert.equal(comps.length, 1);
+  assert.equal(comps[0].seriesIdx, 2);
+  assert.equal(comps[0].beforeTokens, 206135);
+  assert.equal(comps[0].afterTokens, 60467);
+  assert.equal(comps[0].savedTokens, 206135 - 60467);
+
+  // Simulate corrupted v1.9 ledger with 161 phantom async-poll turns, 118.55s TTFT, and sticky 180 peakTps
+  const baseTs = Date.UTC(2026, 11, 9, 14, 0, 0);
+  const corrupted = {
+    daily: {
+      '2026-12-09': {
+        turns: 161,
+        tokens: 34831,
+        chars: 61065,
+        tpsSum: 2998,
+        tpsCount: 37,
+        peakTps: 180,
+        ttftSum: 1577,
+        ttftCount: 139,
+        hourly: { '16': 5303, '22': 1699 },
+        hourlyTurns: { '16': 32, '22': 13 },
+        models: {
+          'DeepSeek V4.1 Flash': { turns: 142, tokens: 28834, chars: 50641, tpsSum: 2485, tpsCount: 28, ttftSum: 1524, ttftCount: 127 },
+        },
+      },
+    },
+    recent: [
+      { ts: baseTs + 11000, model: 'DeepSeek V4.1 Flash', tokens: 239, chars: 416, tps: null, ttft: 118.55 },
+      { ts: baseTs + 7000, model: 'DeepSeek V4.1 Flash', tokens: 240, chars: 416, tps: null, ttft: 0.3 },
+      { ts: baseTs + 1000, model: 'DeepSeek V4.1 Flash', tokens: 238, chars: 413, tps: 49.4, ttft: 0.29 },
+      { ts: baseTs - 90000, model: 'DeepSeek V4.1 Flash', tokens: 918, chars: 1575, tps: 62.5, ttft: 0.75 },
+    ],
+    totalTurns: 161,
+    totalTokens: 34831,
+    peakTps: 180,
+  };
+  const storeGt = {
+    '2026-12-09': {
+      turns: 36,
+      tokens: 38262,
+      chars: 37043,
+      quotaCost: 0,
+      ttftSum: 86.4,
+      ttftCount: 36,
+      hourly: { '16': 6082, '22': 688 },
+      hourlyTurns: { '16': 7, '22': 1 },
+      models: {
+        'DeepSeek V4.1 Flash': { turns: 31, tokens: 32765, chars: 31273, quotaCost: 0, ttftSum: 69.5, ttftCount: 29 },
+        '豆包默认模型': { turns: 5, tokens: 5497, chars: 5770, quotaCost: 0, ttftSum: 16.9, ttftCount: 5 },
+      },
+    },
+  };
+  const repaired = helpers.repairLedgerAnomalies(corrupted, storeGt);
+  assert.equal(repaired.repairRev, 3);
+  assert.equal(repaired.totalTurns, 36);
+  assert.equal(repaired.daily['2026-12-09'].turns, 36);
+  assert.equal(repaired.recent.length, 2, '3 rapid phantom entries within 10s must collapse into 1');
+  assert.ok(repaired.recent.every((r) => r.ttft == null || r.ttft <= 30), '118.55s TTFT outlier must be scrubbed');
+  assert.equal(repaired.peakTps, 62.5, 'Sticky 180 clamp peak must be replaced by real peak 62.5');
+  assert.ok(repaired.ttftSum / repaired.ttftCount < 5, 'Corrupted 11.35s avg TTFT must heal to real ~2.4s');
+}
+
 // 3f. Test computeHeadroomTurns
 {
   assert.equal(helpers.computeHeadroomTurns([{ tokens: 500 }], 299500), null);
@@ -372,7 +442,7 @@ const md = helpers.buildMarkdownExport(sampleTurns, {
 });
 assert.ok(md.includes('# 测试对话'));
 assert.ok(md.includes('DeepSeek V4.1 Flash · 最高 · 300K'));
-assert.ok(md.includes('Doubao Context Viewer v1.9.0'));
+assert.ok(md.includes('Doubao Context Viewer v2.0.0'));
 assert.ok(!md.includes('<details>'), 'Thinking/tool block must be omitted when includeThinking is false');
 
 const mdWithThinking = helpers.buildMarkdownExport(sampleTurns, {
@@ -398,7 +468,7 @@ const html = helpers.buildHtmlExport(sampleTurns, {
   includeThinking: false,
 });
 assert.ok(html.includes('测试&lt;XSS&gt;对话'));
-assert.ok(html.includes('Generated by Doubao Context Viewer v1.9.0'));
+assert.ok(html.includes('Generated by Doubao Context Viewer v2.0.0'));
 assert.ok(!html.includes('class="think-box"'), 'HTML thinking box must be omitted when includeThinking is false');
 
 const htmlWithThinking = helpers.buildHtmlExport(
@@ -422,4 +492,4 @@ assert.ok(htmlWithThinking.includes('class="think-box"'));
 assert.ok(htmlWithThinking.includes('(12 步工具/文件上下文)'));
 assert.ok(htmlWithThinking.includes('排查&lt;script&gt;边界'), 'Thinking HTML must escape angle brackets');
 
-console.log('ALL SELF TESTS PASSED (v1.9.0 manifest/package, semver, fnv1aHex, icons, tokenizer, cleanMessageText, Magpie quota/pace/waffle-5part/headroom, official context calibration, Bento analytics/wave/donut/cost/unknown-id, Markdown/HTML export + thinking/tool details)');
+console.log('ALL SELF TESTS PASSED (v2.0.0 manifest/package, semver, fnv1aHex, icons, tokenizer, cleanMessageText, Magpie quota/pace/waffle-5part/headroom, official context calibration, compaction detection, self-healing ledger repair, Bento analytics/wave/donut/cost/unknown-id, Markdown/HTML export + thinking/tool details)');

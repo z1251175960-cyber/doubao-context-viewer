@@ -1,5 +1,5 @@
 ((rootGlobal) => {
-  const VERSION = '1.9.0';
+  const VERSION = '2.0.0';
   const GITHUB_REPO = 'z1251175960-cyber/doubao-context-viewer';
   const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO}`;
   const GITHUB_API_LATEST = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
@@ -1165,6 +1165,244 @@
     };
   }
 
+  function detectContextCompactions(series) {
+    if (!Array.isArray(series) || series.length < 2) return [];
+    const compactions = [];
+    for (let i = 1; i < series.length; i++) {
+      const prev = Number(series[i - 1]?.tokens || 0);
+      const cur = Number(series[i]?.tokens || 0);
+      if (prev > 0 && cur > 0 && cur < prev * 0.72 && prev - cur >= 15000) {
+        compactions.push({
+          idx: series[i]?.idx ?? i,
+          seriesIdx: i,
+          beforeTokens: prev,
+          afterTokens: cur,
+          savedTokens: prev - cur,
+        });
+      }
+    }
+    return compactions;
+  }
+
+  function repairLedgerAnomalies(rawLedger, storeHistoryDaily = null) {
+    const src = rawLedger && typeof rawLedger === 'object' ? rawLedger : {};
+    const prevRev = Number(src.repairRev || 0);
+
+    // 1. Scrub outlier TTFT/TPS and collapse rapid <25s phantom polling duplicates in recent[]
+    const rawRecent = Array.isArray(src.recent) ? src.recent.filter((r) => r && Number.isFinite(Number(r.ts))) : [];
+    const chrono = [...rawRecent].sort((a, b) => Number(a.ts) - Number(b.ts));
+    const cleanedRecent = [];
+    for (const item of chrono) {
+      const r = { ...item };
+      const ttftN = Number(r.ttft);
+      if (!Number.isFinite(ttftN) || ttftN < 0.05 || ttftN > 30) r.ttft = null;
+      const tpsN = Number(r.tps);
+      if (!Number.isFinite(tpsN) || tpsN <= 0 || tpsN > 2000 || (tpsN >= 179.9 && Number(r.tokens || 0) < 40)) {
+        r.tps = null;
+      }
+
+      const prev = cleanedRecent[cleanedRecent.length - 1];
+      if (prev) {
+        const sameModel = String(prev.model || '') === String(r.model || '');
+        const dt = Math.abs(Number(r.ts) - Number(prev.ts));
+        const sameHash = Boolean(r.h && prev.h && r.h === prev.h);
+        const charDiff = Math.abs(Number(r.chars || 0) - Number(prev.chars || 0));
+        const isPhantomBurst =
+          sameHash ||
+          (sameModel &&
+            dt < 25000 &&
+            (prev.tps == null || r.tps == null || charDiff <= 24));
+        if (isPhantomBurst) {
+          prev.tokens = Math.max(Number(prev.tokens || 0), Number(r.tokens || 0));
+          prev.chars = Math.max(Number(prev.chars || 0), Number(r.chars || 0));
+          prev.tps = r.tps != null ? r.tps : prev.tps;
+          prev.ttft = prev.ttft != null ? prev.ttft : r.ttft;
+          prev.ts = Number(r.ts);
+          if (r.h && !prev.h) prev.h = r.h;
+          if (r.quotaCost != null && prev.quotaCost == null) prev.quotaCost = r.quotaCost;
+          continue;
+        }
+      }
+      cleanedRecent.push(r);
+    }
+    const finalRecent = cleanedRecent.reverse().slice(0, 60);
+
+    const maxValidRecentTps = Math.max(
+      0,
+      ...finalRecent.map((r) => Number(r.tps || 0)).filter((v) => v > 0 && v < 179.5)
+    );
+
+    // Group cleaned recent speed stats by day for accurate day-level restoration
+    const recentSpeedByDay = {};
+    for (const r of finalRecent) {
+      const dk = formatDateKey(new Date(Number(r.ts)));
+      const bucket = recentSpeedByDay[dk] || {
+        tpsSum: 0,
+        tpsCount: 0,
+        peakTps: 0,
+        ttftSum: 0,
+        ttftCount: 0,
+        models: {},
+      };
+      const mn = normalizeDoubaoModelDisplay(r.model || '豆包');
+      const mb = bucket.models[mn] || { tpsSum: 0, tpsCount: 0, ttftSum: 0, ttftCount: 0 };
+      if (r.tps != null && r.tps > 0 && r.tps < 179.5) {
+        bucket.tpsSum += r.tps;
+        bucket.tpsCount += 1;
+        bucket.peakTps = Math.max(bucket.peakTps, r.tps);
+        mb.tpsSum += r.tps;
+        mb.tpsCount += 1;
+      }
+      if (r.ttft != null && r.ttft >= 0.05 && r.ttft <= 30) {
+        bucket.ttftSum += r.ttft;
+        bucket.ttftCount += 1;
+        mb.ttftSum += r.ttft;
+        mb.ttftCount += 1;
+      }
+      bucket.models[mn] = mb;
+      recentSpeedByDay[dk] = bucket;
+    }
+
+    // 2. Clean daily{} anomalies and reconcile phantom-inflated days against storeHistoryDaily ground truth
+    const cleanedDaily = {};
+    for (const [dk, rawSt] of Object.entries(src.daily || {})) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dk) || !rawSt || typeof rawSt !== 'object') continue;
+      const st = {
+        ...rawSt,
+        hourly: { ...(rawSt.hourly || {}) },
+        hourlyTurns: { ...(rawSt.hourlyTurns || {}) },
+        models: {},
+      };
+      for (const [mn, mv] of Object.entries(rawSt.models || {})) {
+        if (mv && typeof mv === 'object') st.models[mn] = { ...mv };
+      }
+
+      const recDay = recentSpeedByDay[dk] || null;
+      const storeDay = storeHistoryDaily && storeHistoryDaily[dk] ? storeHistoryDaily[dk] : null;
+      const storeTurns = Number(storeDay?.turns || 0);
+      const curTurns = Number(st.turns || 0);
+      const isPhantomInflated =
+        storeDay &&
+        storeTurns > 0 &&
+        (curTurns > Math.max(storeTurns * 1.6, storeTurns + 10) || (prevRev === 2 && curTurns < storeTurns));
+
+      if (isPhantomInflated) {
+        st.turns = storeTurns;
+        st.tokens = Math.max(Number(storeDay.tokens || 0), 0);
+        st.chars = Math.max(Number(storeDay.chars || 0), 0);
+        st.hourly = { ...(storeDay.hourly || {}) };
+        st.hourlyTurns = { ...(storeDay.hourlyTurns || {}) };
+        st.quotaCost = Number(storeDay.quotaCost || 0);
+        st.ttftSum = Number(storeDay.ttftSum || 0);
+        st.ttftCount = Number(storeDay.ttftCount || 0);
+        if (recDay && recDay.tpsCount > 0) {
+          st.tpsSum = recDay.tpsSum;
+          st.tpsCount = recDay.tpsCount;
+          st.peakTps = recDay.peakTps;
+        }
+        st.models = {};
+        for (const [rawMn, mv] of Object.entries(storeDay.models || {})) {
+          const mn = normalizeDoubaoModelDisplay(rawMn);
+          const rm = recDay?.models?.[mn];
+          st.models[mn] = {
+            turns: Number(mv.turns || 0),
+            tokens: Number(mv.tokens || 0),
+            chars: Number(mv.chars || 0),
+            quotaCost: Number(mv.quotaCost || 0),
+            tpsSum: rm ? rm.tpsSum : 0,
+            tpsCount: rm ? rm.tpsCount : 0,
+            ttftSum: Number(mv.ttftSum || 0),
+            ttftCount: Number(mv.ttftCount || 0),
+          };
+        }
+      } else {
+        if ((st.peakTps === 150 || st.peakTps === 180) && maxValidRecentTps > 0) {
+          st.peakTps = recDay?.peakTps || maxValidRecentTps;
+        }
+        if (st.ttftCount > 0 && st.ttftSum / st.ttftCount > 20) {
+          if (storeDay && Number(storeDay.ttftCount || 0) > 0) {
+            st.ttftSum = Number(storeDay.ttftSum || 0);
+            st.ttftCount = Number(storeDay.ttftCount || 0);
+          } else if (recDay && recDay.ttftCount > 0) {
+            st.ttftSum = recDay.ttftSum;
+            st.ttftCount = recDay.ttftCount;
+          } else {
+            st.ttftSum = 0;
+            st.ttftCount = 0;
+          }
+          for (const mv of Object.values(st.models)) {
+            if (mv.ttftCount > 0 && mv.ttftSum / mv.ttftCount > 20) {
+              mv.ttftSum = 0;
+              mv.ttftCount = 0;
+            }
+          }
+        }
+      }
+
+      cleanedDaily[dk] = st;
+    }
+
+    // 3. Recompute top-level aggregates & models cleanly from cleanedDaily
+    let totalTurns = 0;
+    let totalTokens = 0;
+    let totalChars = 0;
+    let tpsSum = 0;
+    let tpsCount = 0;
+    let peakTps = 0;
+    let ttftSum = 0;
+    let ttftCount = 0;
+    const rebuiltModels = {};
+    for (const st of Object.values(cleanedDaily)) {
+      totalTurns += Number(st.turns || 0);
+      totalTokens += Number(st.tokens || 0);
+      totalChars += Number(st.chars || 0);
+      tpsSum += Number(st.tpsSum || 0);
+      tpsCount += Number(st.tpsCount || 0);
+      peakTps = Math.max(peakTps, Number(st.peakTps || 0));
+      ttftSum += Number(st.ttftSum || 0);
+      ttftCount += Number(st.ttftCount || 0);
+      for (const [mn, mv] of Object.entries(st.models || {})) {
+        const acc = rebuiltModels[mn] || {
+          turns: 0,
+          tokens: 0,
+          chars: 0,
+          quotaCost: 0,
+          tpsSum: 0,
+          tpsCount: 0,
+          ttftSum: 0,
+          ttftCount: 0,
+        };
+        acc.turns += Number(mv.turns || 0);
+        acc.tokens += Number(mv.tokens || 0);
+        acc.chars += Number(mv.chars || 0);
+        acc.quotaCost = Number(((acc.quotaCost || 0) + Number(mv.quotaCost || 0)).toFixed(2));
+        acc.tpsSum += Number(mv.tpsSum || 0);
+        acc.tpsCount += Number(mv.tpsCount || 0);
+        acc.ttftSum += Number(mv.ttftSum || 0);
+        acc.ttftCount += Number(mv.ttftCount || 0);
+        rebuiltModels[mn] = acc;
+      }
+    }
+    if ((peakTps === 150 || peakTps === 180) && maxValidRecentTps > 0) {
+      peakTps = maxValidRecentTps;
+    }
+
+    return {
+      repairRev: storeHistoryDaily ? Math.max(3, prevRev) : Math.max(1, prevRev),
+      daily: cleanedDaily,
+      models: rebuiltModels,
+      recent: finalRecent,
+      totalTurns,
+      totalTokens,
+      totalChars,
+      tpsSum,
+      tpsCount,
+      peakTps,
+      ttftSum,
+      ttftCount,
+    };
+  }
+
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     if (typeof module !== 'undefined' && module.exports) {
       module.exports = {
@@ -1182,6 +1420,8 @@
         allocateWaffleCells,
         computeHeadroomTurns,
         calibrateOfficialContext,
+        detectContextCompactions,
+        repairLedgerAnomalies,
         normalizeDoubaoModelDisplay,
         resolveDoubaoModelName,
         estimateApiReferenceCny,
@@ -1223,6 +1463,7 @@
 
   let settings = { ...DEFAULT_SETTINGS };
   let ledger = {
+    repairRev: 0,
     daily: {},
     models: {},
     recent: [],
@@ -1257,6 +1498,7 @@
     sessionQuotaCount: 0,
     sessionAllFree: false,
     lastTurnQuota: null,
+    compactions: [],
     parts: { system: 0, user: 0, assistant: 0, thinking: 0, media: 0 },
     cumulativeSeries: [],
   };
@@ -1268,7 +1510,7 @@
   let lastDaemonSyncMs = 0;
   let daemonSyncInFlight = false;
 
-  // Magpie runtime metadata (read-only from main-world-hook.js v6)
+  // Magpie runtime metadata (read-only from main-world-hook.js v7)
   let runtimeState = {
     activeModel: null,
     catalog: null,
@@ -1295,6 +1537,8 @@
     measuredMs: 0,
     chunkCount: 0,
     isPausedForTool: false,
+    streamMsgId: '',
+    isAsyncPoll: false,
     ttftSec: null,
     streamChars: 0,
     streamTokens: 0,
@@ -1326,6 +1570,7 @@
   let initQuotaTimer = null;
   let postTurnQuotaTimer = null;
   let initUpdateTimer = null;
+  let initHealTimer = null;
 
   let updateState = {
     checking: false,
@@ -1372,6 +1617,7 @@
   let ctxFilterTab = 'all';
   let ctxSearchQuery = '';
   let ctxShowAll = false;
+  let expandedTurnIdx = null;
   let themeDetectCache = { val: true, at: 0 };
   let usageRange = '30d';
   let usageSubView = 'overview';
@@ -1475,6 +1721,10 @@
       } catch {}
     }
     if (needsSave) saveSettings();
+    if (Number(ledger.repairRev || 0) < 1 && (ledger.totalTurns > 0 || (ledger.recent || []).length > 0)) {
+      ledger = repairLedgerAnomalies(ledger, null);
+      saveLedger(true);
+    }
   }
 
   function saveSettings(skipDaemonSync = false) {
@@ -1530,10 +1780,20 @@
 
       let changed = false;
       if (data.ledger && typeof data.ledger === 'object') {
-        const prevSig = `${ledger.totalTurns}:${ledger.totalTokens}:${(ledger.recent || []).length}`;
-        const nextSig = `${data.ledger.totalTurns || 0}:${data.ledger.totalTokens || 0}:${(data.ledger.recent || []).length}`;
-        if (clearLedger || Number(data.ledger.totalTokens || 0) > Number(ledger.totalTokens || 0) || Number(data.ledger.totalTurns || 0) > Number(ledger.totalTurns || 0) || (data.ledger.recent || []).length > (ledger.recent || []).length) {
+        const prevSig = `${ledger.repairRev || 0}:${ledger.totalTurns}:${ledger.totalTokens}:${(ledger.recent || []).length}`;
+        const nextSig = `${data.ledger.repairRev || 0}:${data.ledger.totalTurns || 0}:${data.ledger.totalTokens || 0}:${(data.ledger.recent || []).length}`;
+        const remoteRev = Number(data.ledger.repairRev || 0);
+        const localRev = Number(ledger.repairRev || 0);
+        const shouldAdopt =
+          clearLedger ||
+          remoteRev > localRev ||
+          (remoteRev === localRev &&
+            (Number(data.ledger.totalTokens || 0) > Number(ledger.totalTokens || 0) ||
+              Number(data.ledger.totalTurns || 0) > Number(ledger.totalTurns || 0) ||
+              (data.ledger.recent || []).length > (ledger.recent || []).length));
+        if (shouldAdopt) {
           ledger = {
+            repairRev: remoteRev,
             daily: {},
             models: {},
             recent: [],
@@ -1737,6 +1997,8 @@
       }
     }
 
+    const compactions = detectContextCompactions(finalCumulativeSeries);
+
     return {
       turns,
       totalChars,
@@ -1748,6 +2010,7 @@
       sessionQuotaCount,
       sessionAllFree: sessionQuotaCount > 0 && sessionFreeCount === sessionQuotaCount,
       lastTurnQuota,
+      compactions,
       parts: finalParts,
       cumulativeSeries: finalCumulativeSeries,
     };
@@ -1912,20 +2175,78 @@
     return `${detectCurrentModelName()} · ${formatCompact(getEffectiveContextBudget())}`;
   }
 
+  async function healLedgerWithStoreIfNeeded() {
+    if (tornDown || Number(ledger.repairRev || 0) >= 3) return;
+    try {
+      const storeRes = await callMainRpc('read-store-history', {}, 3200);
+      if (tornDown || !storeRes?.ok || !storeRes.data?.daily) return;
+      ledger = repairLedgerAnomalies(ledger, storeRes.data.daily);
+      saveLedger(false);
+      renderAll();
+    } catch {}
+  }
+
   function recordSettledTurn(turnTokens, turnChars, meta = {}) {
     if (turnTokens <= 0 && turnChars <= 0) return;
     const now = new Date();
     const key = formatDateKey(now);
     const hourKey = String(now.getHours());
     const modelName = String(meta.model || '豆包').trim() || '豆包';
+    const turnHash = String(meta.turnHash || '').trim();
 
     if (!ledger.daily) ledger.daily = {};
     if (!ledger.models) ledger.models = {};
+    if (!Array.isArray(ledger.recent)) ledger.recent = [];
+
+    const tpsVal = Number(meta.tps);
+    const validTps = Number.isFinite(tpsVal) && tpsVal > 0 && tpsVal < 2000;
+    const ttftVal = Number(meta.ttftSec);
+    const validTtft = Number.isFinite(ttftVal) && ttftVal >= 0.05 && ttftVal <= 30;
+    const qCostVal = Number(meta.quotaCost);
+    const validQCost = Number.isFinite(qCostVal) && qCostVal > 0 ? Number(qCostVal.toFixed(2)) : 0;
+
+    // Idempotent in-place update when the same assistant message_id settles across async chunks
+    if (turnHash) {
+      const existing = ledger.recent.slice(0, 10).find((r) => r && r.h === turnHash);
+      if (existing) {
+        const deltaTok = Math.max(0, turnTokens - Number(existing.tokens || 0));
+        const deltaChars = Math.max(0, turnChars - Number(existing.chars || 0));
+        const entry = ledger.daily[key];
+        if (entry && (deltaTok > 0 || deltaChars > 0)) {
+          entry.tokens = (entry.tokens || 0) + deltaTok;
+          entry.chars = (entry.chars || 0) + deltaChars;
+          if (!entry.hourly) entry.hourly = {};
+          entry.hourly[hourKey] = (entry.hourly[hourKey] || 0) + deltaTok;
+          const dm = entry.models?.[modelName];
+          if (dm) {
+            dm.tokens = (dm.tokens || 0) + deltaTok;
+            dm.chars = (dm.chars || 0) + deltaChars;
+          }
+          ledger.totalTokens = (ledger.totalTokens || 0) + deltaTok;
+          ledger.totalChars = (ledger.totalChars || 0) + deltaChars;
+          const lm = ledger.models?.[modelName];
+          if (lm) {
+            lm.tokens = (lm.tokens || 0) + deltaTok;
+            lm.chars = (lm.chars || 0) + deltaChars;
+          }
+        }
+        existing.tokens = Math.max(Number(existing.tokens || 0), turnTokens);
+        existing.chars = Math.max(Number(existing.chars || 0), turnChars);
+        if (validTps && existing.tps == null) {
+          existing.tps = Number(tpsVal.toFixed(1));
+        }
+        if (validQCost > 0) existing.quotaCost = validQCost;
+        existing.ts = now.getTime();
+        saveLedger();
+        return;
+      }
+    }
 
     const entry = ledger.daily[key] || { turns: 0, tokens: 0, chars: 0 };
     entry.turns = (entry.turns || 0) + 1;
     entry.tokens = (entry.tokens || 0) + turnTokens;
     entry.chars = (entry.chars || 0) + turnChars;
+    if (validQCost > 0) entry.quotaCost = Number(((entry.quotaCost || 0) + validQCost).toFixed(2));
 
     if (!entry.hourly) entry.hourly = {};
     entry.hourly[hourKey] = (entry.hourly[hourKey] || 0) + turnTokens;
@@ -1937,6 +2258,7 @@
       turns: 0,
       tokens: 0,
       chars: 0,
+      quotaCost: 0,
       tpsSum: 0,
       tpsCount: 0,
       ttftSum: 0,
@@ -1945,9 +2267,8 @@
     dm.turns = (dm.turns || 0) + 1;
     dm.tokens = (dm.tokens || 0) + turnTokens;
     dm.chars = (dm.chars || 0) + turnChars;
+    if (validQCost > 0) dm.quotaCost = Number(((dm.quotaCost || 0) + validQCost).toFixed(2));
 
-    const tpsVal = Number(meta.tps);
-    const validTps = Number.isFinite(tpsVal) && tpsVal > 0 && tpsVal < 2000;
     if (validTps) {
       entry.tpsSum = (entry.tpsSum || 0) + tpsVal;
       entry.tpsCount = (entry.tpsCount || 0) + 1;
@@ -1959,8 +2280,6 @@
       ledger.peakTps = Math.max(ledger.peakTps || 0, tpsVal);
     }
 
-    const ttftVal = Number(meta.ttftSec);
-    const validTtft = Number.isFinite(ttftVal) && ttftVal > 0 && ttftVal < 120;
     if (validTtft) {
       entry.ttftSum = (entry.ttftSum || 0) + ttftVal;
       entry.ttftCount = (entry.ttftCount || 0) + 1;
@@ -1980,6 +2299,7 @@
       turns: 0,
       tokens: 0,
       chars: 0,
+      quotaCost: 0,
       tpsSum: 0,
       tpsCount: 0,
       ttftSum: 0,
@@ -1988,6 +2308,7 @@
     lm.turns = (lm.turns || 0) + 1;
     lm.tokens = (lm.tokens || 0) + turnTokens;
     lm.chars = (lm.chars || 0) + turnChars;
+    if (validQCost > 0) lm.quotaCost = Number(((lm.quotaCost || 0) + validQCost).toFixed(2));
     if (validTps) {
       lm.tpsSum = (lm.tpsSum || 0) + tpsVal;
       lm.tpsCount = (lm.tpsCount || 0) + 1;
@@ -1998,16 +2319,15 @@
     }
     ledger.models[modelName] = lm;
 
-    if (!Array.isArray(ledger.recent)) ledger.recent = [];
-    const qCostVal = Number(meta.quotaCost);
     ledger.recent.unshift({
       ts: now.getTime(),
+      ...(turnHash ? { h: turnHash } : {}),
       model: modelName,
       tokens: turnTokens,
       chars: turnChars,
       tps: validTps ? Number(tpsVal.toFixed(1)) : null,
       ttft: validTtft ? Number(ttftVal.toFixed(2)) : null,
-      ...(Number.isFinite(qCostVal) && qCostVal > 0 ? { quotaCost: Number(qCostVal.toFixed(2)) } : {}),
+      ...(validQCost > 0 ? { quotaCost: validQCost } : {}),
     });
     if (ledger.recent.length > 60) ledger.recent.length = 60;
     saveLedger();
@@ -2331,6 +2651,7 @@
     clearSpeedTimers();
     consecutiveIdleGrowth = 0;
     speedState.phase = 'idle';
+    speedState.waitStartMs = 0;
     speedState.sseActive = false;
     speedState.sseHandoffUntil = 0;
     speedState.sawBreakBtn = false;
@@ -2340,6 +2661,8 @@
     speedState.measuredMs = 0;
     speedState.chunkCount = 0;
     speedState.isPausedForTool = false;
+    speedState.streamMsgId = '';
+    speedState.isAsyncPoll = false;
     renderCapsuleOnly();
   }
 
@@ -2394,7 +2717,7 @@
     renderCapsuleOnly();
   }
 
-  function enterStreamingState(firstTokenMs = performance.now()) {
+  function enterStreamingState(firstTokenMs = performance.now(), reqStartMs = 0) {
     if (waitTimer) {
       clearInterval(waitTimer);
       waitTimer = null;
@@ -2403,9 +2726,16 @@
       clearTimeout(fastSettleTimer);
       fastSettleTimer = null;
     }
-    const baseWait = speedState.waitStartMs > 0 ? speedState.waitStartMs : firstTokenMs;
+    const waitDelta = speedState.waitStartMs > 0 ? firstTokenMs - speedState.waitStartMs : -1;
+    const reqDelta = reqStartMs > 0 ? firstTokenMs - reqStartMs : -1;
+    let nextTtft = speedState.ttftSec != null && speedState.ttftSec <= 30 ? speedState.ttftSec : null;
+    if (waitDelta >= 0 && waitDelta <= 30000) {
+      nextTtft = Math.max(0.05, waitDelta / 1000);
+    } else if (reqDelta >= 0 && reqDelta <= 30000) {
+      nextTtft = Math.max(0.05, reqDelta / 1000);
+    }
     speedState.phase = 'streaming';
-    speedState.ttftSec = Math.max(0.05, (firstTokenMs - baseWait) / 1000);
+    speedState.ttftSec = nextTtft;
     speedState.streamStartMs = firstTokenMs;
     speedState.lastDeltaMs = firstTokenMs;
     speedState.activeStreamMs = 0;
@@ -2495,13 +2825,28 @@
   function settleStream(endMs = performance.now()) {
     if (speedState.phase !== 'streaming' && speedState.phase !== 'waiting') return;
     clearSpeedTimers();
+    const settledMsgId = speedState.streamMsgId;
+    speedState.waitStartMs = 0;
     speedState.sseActive = false;
     speedState.sseHandoffUntil = 0;
     speedState.sawBreakBtn = false;
     speedState.isPausedForTool = false;
+    speedState.isAsyncPoll = false;
 
     const lastAssist = getLastAssistantSnapshot(domConversationSnapshot);
     const storeLastAssist = [...(conversationSnapshot.turns || [])].reverse().find((t) => t.role === 'assistant') || null;
+
+    // Zero-delta guard: a background/heartbeat SSE stream that emitted zero chunks and grew no new message must never record an old DOM reply
+    if (
+      speedState.streamTokens === 0 &&
+      speedState.chunkCount === 0 &&
+      lastAssist.count <= speedState.baselineAssistantCount &&
+      lastAssist.lastChars <= speedState.baselineAssistantChars
+    ) {
+      enterIdleState();
+      return;
+    }
+
     const storeGenTokens = storeLastAssist
       ? (storeLastAssist.assistantTokens || 0) + (storeLastAssist.thinkingTokens || 0)
       : 0;
@@ -2539,7 +2884,12 @@
       ? Math.min(300, speedState.measuredChars / (speedState.measuredMs / 1000))
       : speedState.emaCps ?? (validRate ? fallbackCps : null);
 
-    const sig = `${currentRoute}:${conversationSnapshot.turns.length}:${finalChars}`;
+    const turnUid =
+      settledMsgId ||
+      storeLastAssist?.domId ||
+      `${currentRoute}:a${Math.max(1, lastAssist.count || conversationSnapshot.turns.length)}`;
+    const turnHash = fnv1aHex(turnUid);
+    const sig = `${turnHash}:${finalChars}`;
     if (
       sig !== speedState.recordedTurnSignature &&
       finalTokens > 0 &&
@@ -2549,6 +2899,7 @@
       speedState.recordedTurnSignature = sig;
       const settledModel = storeLastAssist?.officialModel || detectCurrentModelName();
       recordSettledTurn(finalTokens, finalChars, {
+        turnHash,
         tps: validRate ? speedState.settledTps : null,
         ttftSec: speedState.ttftSec ?? storeLastAssist?.officialTtftSec ?? null,
         model: settledModel,
@@ -2564,6 +2915,7 @@
       }, 1200);
     }
 
+    speedState.streamMsgId = '';
     scheduleAutoHideIfNeeded();
     renderAll();
   }
@@ -2572,18 +2924,25 @@
     if (settleIdleTimer) clearTimeout(settleIdleTimer);
     settleIdleTimer = setTimeout(() => {
       if (tornDown || speedState.phase !== 'streaming') return;
-      if (
-        !speedState.sseActive &&
-        isDoubaoGeneratingDom() &&
-        performance.now() - speedState.streamStartMs < 120000
-      ) {
+      const now = performance.now();
+      const generatingDom = isDoubaoGeneratingDom();
+      // Never settle mid-turn while Doubao's stop/break button is still active (up to 10 min for long Slides/Agent tasks)
+      if (generatingDom && now - (speedState.streamStartMs || now) < 600000) {
+        if (now - speedState.lastDeltaMs > 1500 && !speedState.isPausedForTool) {
+          speedState.isPausedForTool = true;
+          renderCapsuleOnly();
+        }
         resetSettleIdleTimer();
         return;
       }
+      if (!generatingDom && speedState.streamTokens === 0 && speedState.chunkCount === 0) {
+        enterIdleState();
+        return;
+      }
       if (!speedState.sseActive) {
-        settleStream(performance.now());
-      } else if (performance.now() - speedState.lastDeltaMs > 2500) {
-        settleStream(performance.now());
+        settleStream(now);
+      } else if (now - speedState.lastDeltaMs > 2500) {
+        settleStream(now);
       } else {
         resetSettleIdleTimer();
       }
@@ -2881,6 +3240,8 @@
         color: var(--fg);
         user-select: none;
         cursor: pointer;
+        max-width: calc(100vw - 20px);
+        overflow: hidden;
         transition: opacity 0.16s ease, border-color 0.16s ease, background 0.16s ease;
         font-variant-numeric: tabular-nums;
         font-size: 11.5px;
@@ -3590,6 +3951,7 @@
       .ctx-spark svg { display: block; width: 100%; height: 100%; overflow: visible; }
       .ctx-spark .area { fill: color-mix(in srgb, var(--k-user) 16%, transparent); }
       .ctx-spark .line { fill: none; stroke: var(--k-user); stroke-width: 1.5; stroke-linejoin: round; }
+      .ctx-spark .compact-mark { stroke: var(--amber); stroke-width: 1.25; stroke-dasharray: 2 2; opacity: 0.9; }
 
       /* Contents Part-by-Part Turn List */
       .ctx-contents {
@@ -3631,6 +3993,61 @@
       }
       .ctx-row:hover .ctx-copy-btn, .ctx-copy-btn:focus { opacity: 1; }
       .ctx-copy-btn:hover { background: var(--card); border-color: var(--line); color: var(--fg); }
+      .ctx-detail-btn {
+        flex: none;
+        border: 1px solid var(--line-2);
+        background: var(--card-2);
+        color: var(--muted);
+        border-radius: 5px;
+        padding: 1px 6px;
+        font-size: 10px;
+        cursor: pointer;
+        font-family: inherit;
+        transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+      }
+      .ctx-detail-btn:hover, .ctx-detail-btn.open { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+      .ctx-turn-drawer {
+        margin: 2px 0 6px 14px;
+        padding: 8px 10px;
+        border-radius: 9px;
+        background: var(--card-2);
+        border: 1px solid var(--line);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        font-size: 11px;
+        color: var(--fg-2);
+        overflow-x: hidden;
+        word-break: break-word;
+      }
+      .ctx-td-meta { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+      .ctx-td-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 1px 6px;
+        border-radius: 5px;
+        background: var(--pill);
+        color: var(--fg-2);
+        font-family: var(--code);
+        font-size: 10px;
+      }
+      .ctx-td-chip.hi { background: var(--accent-soft); color: var(--accent); }
+      .ctx-td-think {
+        margin-top: 2px;
+        padding: 6px 8px;
+        border-radius: 7px;
+        background: var(--bg);
+        border: 1px solid var(--line-2);
+        max-height: 112px;
+        overflow-y: auto;
+        font-size: 10.5px;
+        line-height: 1.48;
+        color: var(--muted);
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .ctx-td-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
       .ctx-rows { display: flex; flex-direction: column; gap: 2px; }
       .ctx-row {
         display: flex;
@@ -4277,9 +4694,10 @@
       }
       .u-speed-badge.muted { background: var(--pill); color: var(--muted); font-weight: 500; }
       @media (max-width: 580px) {
-        .u-feed-table { table-layout: fixed; }
-        .u-feed-table th, .u-feed-table td { padding: 6px 5px; font-size: 10.5px; }
-        .u-feed-table .col-ttft, .u-feed-table .col-cost, .u-feed-chars { display: none; }
+        .u-feed-table { table-layout: fixed; width: 100%; }
+        .u-feed-table th, .u-feed-table td { padding: 5px 4px; font-size: 10px; overflow: hidden; text-overflow: ellipsis; }
+        .u-feed-table .col-ttft, .u-feed-table .col-cost, .u-feed-chars, .u-feed-date { display: none; }
+        .u-feed-table .u-speed-badge { padding: 1px 5px; font-size: 9.5px; }
       }
 
       .usage-footer {
@@ -4555,7 +4973,7 @@
           </div>
         </div>
       </div>
-      <div class="qp-foot">${escapeHtml(quotaFootPart)}点击胶囊打开完整看板</div>
+      <div class="qp-foot">${escapeHtml(quotaFootPart)}点击胶囊或按 Alt+D 打开看板</div>
     `;
 
     els.quickPop.hidden = false;
@@ -4638,7 +5056,15 @@
     });
     addTrackedListener(window, 'keydown', (e) => {
       if (quickPopVisible) hideQuickPop();
-      if (e.key === 'Escape' && dashboardOpen) closeDashboard();
+      if (e.key === 'Escape' && dashboardOpen) {
+        closeDashboard();
+        return;
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && String(e.code || '').toLowerCase() === 'keyd') {
+        e.preventDefault();
+        if (dashboardOpen) closeDashboard();
+        else openDashboard('session');
+      }
     });
 
     els.tabBar.addEventListener('click', (e) => {
@@ -4979,6 +5405,10 @@
         composer.closest('[class*="input"], [class*="editor"]') ||
         composer.parentElement;
       const rect = (container || composer).getBoundingClientRect();
+      const maxFloatW = Math.min(rect.width, window.innerWidth - 24);
+      if ((rect.width < 450 || window.innerWidth < 460) && (els.capsule.offsetWidth || 0) > maxFloatW) {
+        applyCapsuleTexts(meta.sp, meta.used, meta.budget, meta.pct, 'compact');
+      }
       const capW = els.capsule.offsetWidth || 230;
       const capH = els.capsule.offsetHeight || 30;
       const left = Math.round(Math.max(12, Math.min(window.innerWidth - capW - 12, rect.right - capW)));
@@ -5269,7 +5699,7 @@
     `;
   }
 
-  function buildSparklineSvg(series, budget) {
+  function buildSparklineSvg(series, budget, compactions = []) {
     if (!Array.isArray(series) || series.length < 2) return '';
     const W = 260;
     const H = 28;
@@ -5280,12 +5710,34 @@
     const y = (v) => H - pad - (v / top) * (H - pad * 2);
     const pts = series.map((p, i) => `${x(i).toFixed(1)},${y(p.tokens).toFixed(1)}`);
     const area = `M${pts[0]} L${pts.slice(1).join(' L')} L${x(series.length - 1).toFixed(1)},${H} L${x(0).toFixed(1)},${H} Z`;
+    const compactMarks = (Array.isArray(compactions) ? compactions : [])
+      .filter((c) => Number.isInteger(c?.seriesIdx) && c.seriesIdx > 0 && c.seriesIdx < series.length)
+      .map((c) => {
+        const cx = x(c.seriesIdx).toFixed(1);
+        return `<line class="compact-mark" x1="${cx}" y1="${pad}" x2="${cx}" y2="${H - pad}"><title>自动压缩：${formatCompact(c.beforeTokens)} → ${formatCompact(c.afterTokens)}（释放 ${formatCompact(c.savedTokens)}）</title></line>`;
+      })
+      .join('');
     return `
       <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
         <path class="area" d="${area}"></path>
         <polyline class="line" points="${pts.join(' ')}"></polyline>
+        ${compactMarks}
       </svg>
     `;
+  }
+
+  function formatSparkSummaryText() {
+    const base = `${conversationSnapshot.turns.length} 条增长轨迹`;
+    const comps = Array.isArray(conversationSnapshot.compactions) ? conversationSnapshot.compactions : [];
+    if (!comps.length) return { text: base, title: base };
+    const saved = comps.reduce((s, c) => s + Number(c.savedTokens || 0), 0);
+    const detail = comps
+      .map((c) => `${formatCompact(c.beforeTokens)}→${formatCompact(c.afterTokens)}`)
+      .join('，');
+    return {
+      text: `${base} · 自动压缩 ×${comps.length} (省 ${formatCompact(saved)})`,
+      title: `检测到服务端上下文自动压缩：${detail}`,
+    };
   }
 
   function getFilteredTurns() {
@@ -5340,6 +5792,42 @@
             ? `<code class="ctx-qtag ${t.officialQuota.free ? '' : 'paid'}">${escapeHtml(t.officialQuota.label)}</code>`
             : '';
         const modelTip = t.officialModel ? ` · 模型 ${t.officialModel}` : '';
+        const canInspect = Boolean(
+          t.role === 'assistant' &&
+            (t.officialCtx || t.officialModel || t.officialQuota || t.thinkingText || t.toolCount > 0)
+        );
+        const isExpanded = canInspect && expandedTurnIdx === idx;
+        const detailBtn = canInspect
+          ? `<button class="ctx-detail-btn ${isExpanded ? 'open' : ''}" data-detail-turn="${idx}" type="button" title="展开/收起第 #${idx + 1} 条消息官方遥测与思考详情">${isExpanded ? '收起' : '详情'}</button>`
+          : '';
+        let drawerHtml = '';
+        if (isExpanded) {
+          const chips = [];
+          if (t.officialModel) chips.push(`<span class="ctx-td-chip hi">模型 ${escapeHtml(t.officialModel)}</span>`);
+          if (t.officialCtx) {
+            const oc = t.officialCtx;
+            const sysK = formatCompact((oc.systemPrompt || 0) + (oc.skills || 0));
+            chips.push(
+              `<span class="ctx-td-chip">官方上下文 ${formatCompact(oc.totalUsed)} (系统 ${sysK} · 消息 ${formatCompact(oc.messages || 0)} · 工具 ${formatCompact(oc.tools || 0)})</span>`
+            );
+          }
+          if (t.toolCount > 0) chips.push(`<span class="ctx-td-chip">工具调用 ${t.toolCount} 步</span>`);
+          if (t.officialTtftSec != null) chips.push(`<span class="ctx-td-chip">首包 ${t.officialTtftSec.toFixed(2)}s</span>`);
+          if (t.officialQuota) chips.push(`<span class="ctx-td-chip">${escapeHtml(t.officialQuota.label)}</span>`);
+          const thinkHtml = t.thinkingText
+            ? `<div class="ctx-td-think">${escapeHtml(t.thinkingText.slice(0, 1200))}${t.thinkingText.length > 1200 ? '…' : ''}</div>`
+            : '';
+          const thinkCopyBtn = t.thinkingText
+            ? `<button class="ctx-detail-btn" data-copy-think="${idx}" type="button">复制思考 (${formatCompact(t.thinkingText.length)} 字)</button>`
+            : '';
+          drawerHtml = `
+            <div class="ctx-turn-drawer">
+              <div class="ctx-td-meta">${chips.join('')}</div>
+              ${thinkHtml}
+              ${thinkCopyBtn ? `<div class="ctx-td-actions">${thinkCopyBtn}</div>` : ''}
+            </div>
+          `;
+        }
         return `
           <div class="ctx-row" data-turn-idx="${idx}" data-part="${part}" title="占本会话 ${sharePct}%${escapeHtml(modelTip)} · 点击定位到豆包原对话第 ${idx + 1} 条消息">
             <i class="pdot k-${part}"></i>
@@ -5348,11 +5836,13 @@
               <span>${preview}</span>
             </span>
             <button class="ctx-copy-btn" data-copy-turn="${idx}" type="button" title="复制第 #${idx + 1} 条消息正文">复制</button>
+            ${detailBtn}
             ${qBadge}
             <code class="ctx-tag">${escapeHtml(tag)}</code>
             <span class="ctx-mini"><i class="k-${part}" style="width:${pctW}%"></i></span>
             <span class="ctx-v">${formatCompact(t.tokens)}</span>
           </div>
+          ${drawerHtml}
         `;
       })
       .join('');
@@ -5515,6 +6005,29 @@
   function bindContextRowClicks() {
     const rowsEl = els.modalBody?.querySelector('#ctxRows');
     if (!rowsEl) return;
+    rowsEl.querySelectorAll('.ctx-detail-btn[data-detail-turn]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.detailTurn);
+        expandedTurnIdx = expandedTurnIdx === idx ? null : idx;
+        rowsEl.innerHTML = buildContextRowsHtml();
+        bindContextRowClicks();
+      });
+    });
+    rowsEl.querySelectorAll('[data-copy-think]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.copyThink);
+        const turn = conversationSnapshot.turns[idx];
+        if (!turn?.thinkingText) return;
+        try {
+          await navigator.clipboard.writeText(turn.thinkingText);
+          showToast(`已复制第 #${idx + 1} 条思考过程`);
+        } catch {
+          showToast('剪贴板写入失败');
+        }
+      });
+    });
     rowsEl.querySelectorAll('.ctx-copy-btn').forEach((btn) => {
       btn.addEventListener('click', async (e) => {
         e.stopPropagation();
@@ -5531,7 +6044,7 @@
     });
     rowsEl.querySelectorAll('.ctx-row').forEach((row) => {
       row.addEventListener('click', (e) => {
-        if (e.target.closest('.ctx-copy-btn')) return;
+        if (e.target.closest('.ctx-copy-btn, .ctx-detail-btn')) return;
         const idx = Number(row.dataset.turnIdx);
         const targetTurn = conversationSnapshot.turns[idx];
         let targetEl = targetTurn?.el;
@@ -5717,8 +6230,16 @@
         const hasSeries = conversationSnapshot.cumulativeSeries.length >= 2;
         sparkRow.hidden = !hasSeries;
         if (hasSeries) {
-          sparkHost.innerHTML = buildSparklineSvg(conversationSnapshot.cumulativeSeries, budget);
-          if (sparkSub) sparkSub.textContent = `${conversationSnapshot.turns.length} 条增长轨迹`;
+          sparkHost.innerHTML = buildSparklineSvg(
+            conversationSnapshot.cumulativeSeries,
+            budget,
+            conversationSnapshot.compactions
+          );
+          if (sparkSub) {
+            const spInfo = formatSparkSummaryText();
+            sparkSub.textContent = spInfo.text;
+            sparkSub.title = spInfo.title;
+          }
         }
       }
       const rowsEl = els.modalBody.querySelector('#ctxRows');
@@ -5805,8 +6326,8 @@
 
         <div class="ctx-session" id="ctxSparkRow" ${hasSeries ? '' : 'hidden'}>
           <span class="ctx-k">本会话增长</span>
-          <span class="ctx-spark" id="ctxSparkHost">${hasSeries ? buildSparklineSvg(conversationSnapshot.cumulativeSeries, budget) : ''}</span>
-          <span class="ctx-sub" id="ctxSparkSub">${conversationSnapshot.turns.length} 条增长轨迹</span>
+          <span class="ctx-spark" id="ctxSparkHost">${hasSeries ? buildSparklineSvg(conversationSnapshot.cumulativeSeries, budget, conversationSnapshot.compactions) : ''}</span>
+          <span class="ctx-sub" id="ctxSparkSub" title="${escapeHtml(formatSparkSummaryText().title)}">${escapeHtml(formatSparkSummaryText().text)}</span>
         </div>
 
         <div class="ctx-contents">
@@ -5870,6 +6391,10 @@
       try {
         const storeRes = await callMainRpc('read-store-history', {}, 3000);
         if (storeRes?.ok && storeRes.data && storeRes.data.daily) {
+          if (Number(ledger.repairRev || 0) < 3) {
+            ledger = repairLedgerAnomalies(ledger, storeRes.data.daily);
+            saveLedger(false);
+          }
           for (const h of storeRes.data.convHashes || []) {
             if (h) storeCoveredHashes.add(String(h));
           }
@@ -6149,6 +6674,7 @@
               turns: 0,
               tokens: 0,
               chars: 0,
+              quotaCost: 0,
               tpsSum: 0,
               tpsCount: 0,
               ttftSum: 0,
@@ -6157,6 +6683,7 @@
             prev.turns += tr;
             prev.tokens += tk;
             prev.chars += Number(mv.chars || 0);
+            prev.quotaCost = Number(((prev.quotaCost || 0) + Number(mv.quotaCost || 0)).toFixed(2));
             prev.tpsSum += ts;
             prev.tpsCount += tc;
             prev.ttftSum += fs;
@@ -6268,6 +6795,7 @@
               turns: 0,
               tokens: 0,
               chars: 0,
+              quotaCost: 0,
               tpsSum: 0,
               tpsCount: 0,
               ttftSum: 0,
@@ -6276,6 +6804,7 @@
             acc.turns += Number(mv.turns || 0);
             acc.tokens += Number(mv.tokens || 0);
             acc.chars += Number(mv.chars || 0);
+            acc.quotaCost = Number(((acc.quotaCost || 0) + Number(mv.quotaCost || 0)).toFixed(2));
             acc.ttftSum += Number(mv.ttftSum || 0);
             acc.ttftCount += Number(mv.ttftCount || 0);
             cleanHistModels[mn] = acc;
@@ -6361,6 +6890,7 @@
             turns: 0,
             tokens: 0,
             chars: 0,
+            quotaCost: 0,
             tpsSum: 0,
             tpsCount: 0,
             ttftSum: 0,
@@ -6369,6 +6899,7 @@
           acc.turns += Number(mv.turns || 0);
           acc.tokens += Number(mv.tokens || 0);
           acc.chars += Number(mv.chars || 0);
+          acc.quotaCost = Number(((acc.quotaCost || 0) + Number(mv.quotaCost || 0)).toFixed(2));
           acc.tpsSum += Number(mv.tpsSum || 0);
           acc.tpsCount += Number(mv.tpsCount || 0);
           acc.ttftSum += Number(mv.ttftSum || 0);
@@ -6437,6 +6968,7 @@
           turns: m.turns,
           tokens: m.tokens,
           chars: m.chars,
+          quotaCost: Number(m.quotaCost || 0),
           avgTps: mTpsCnt > 0 ? mTpsSum / mTpsCnt : null,
           avgTtft: mTtftCnt > 0 ? mTtftSum / mTtftCnt : null,
           cny: costObj.cny,
@@ -7286,7 +7818,10 @@
                 const pct = Math.max(1, Math.round((m.tokens / totalModelTok) * 100));
                 const speedMeta = m.avgTps
                   ? `实测 ${m.avgTps.toFixed(1)} tok/s${m.avgTtft ? ` · 首字 ${m.avgTtft.toFixed(2)}s` : ''}`
-                  : '历史会话归类估算';
+                  : m.avgTtft
+                    ? `首字 ${m.avgTtft.toFixed(2)}s`
+                    : '历史会话归类估算';
+                const qMeta = m.quotaCost > 0 ? ` · 实扣 ${m.quotaCost} 额度` : '';
                 return `
                   <div class="u-lb-row" data-donut-hover="${idx}" data-donut-name="${escapeHtml(m.name)}" data-donut-pct="${pct}%">
                     <div class="u-lb-top">
@@ -7299,7 +7834,7 @@
                     </div>
                     <div class="u-lb-bar"><i style="width:${pct}%;background:${m.color}"></i></div>
                     <div class="u-lb-meta">
-                      <span>${formatCompact(m.tokens)} tok (${pct}%) · ${m.turns} 轮</span>
+                      <span>${formatCompact(m.tokens)} tok (${pct}%) · ${m.turns} 轮${escapeHtml(qMeta)}</span>
                       <span>${speedMeta} · 基准 ¥${m.ratePer1M}/M</span>
                     </div>
                   </div>
@@ -7354,6 +7889,7 @@
         chars: Number(r.chars || 0),
         tps: r.tps,
         ttft: r.ttft,
+        quotaCost: Number(r.quotaCost || 0) > 0 ? Number(r.quotaCost) : null,
         liveTag: '实测',
       }));
 
@@ -7404,14 +7940,15 @@
                   r.tps != null
                     ? `<span class="u-speed-badge">${Number(r.tps).toFixed(1)} t/s</span>`
                     : `<span class="u-speed-badge muted">${r.liveTag}</span>`;
+                const costText = r.quotaCost != null ? `-${r.quotaCost} 额度` : formatCny(cost);
                 return `
                   <tr>
-                    <td style="white-space:nowrap;color:var(--fg)">${escapeHtml(r.timeStr)} <span style="font-size:10px;color:var(--muted)">${escapeHtml(r.dateTag)}</span></td>
+                    <td style="white-space:nowrap;color:var(--fg)">${escapeHtml(r.timeStr)} <span class="u-feed-date" style="font-size:10px;color:var(--muted)">${escapeHtml(r.dateTag)}</span></td>
                     <td style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><span style="display:inline-flex;align-items:center;gap:5px"><i class="pdot" style="background:${col}"></i>${escapeHtml(r.model)}</span></td>
                     <td style="white-space:nowrap"><strong style="color:var(--fg)">${formatCompact(r.tokens)}</strong> tok <span class="u-feed-chars" style="color:var(--muted)">· ${formatCompact(r.chars)} 字</span></td>
                     <td class="col-ttft">${r.ttft != null ? `${Number(r.ttft).toFixed(2)}s` : '--'}</td>
                     <td style="white-space:nowrap">${speedHtml}</td>
-                    <td class="col-cost" style="font-family:var(--code);color:var(--amber)">${formatCny(cost)}</td>
+                    <td class="col-cost" style="font-family:var(--code);color:var(--amber)">${escapeHtml(costText)}</td>
                   </tr>
                 `;
               })
@@ -7734,6 +8271,7 @@
       }
       clearConfirmArmed = false;
       ledger = {
+        repairRev: 3,
         daily: {},
         models: {},
         recent: [],
@@ -8365,6 +8903,19 @@
 
     addTrackedListener(window, '__dbcv_sse__', (e) => {
       const detail = e?.detail || {};
+      const isAsyncPoll = Boolean(detail.isAsyncPoll);
+      // Isolate idle launcher/home views from background account-wide /chat/async/chunk_stream sync frames
+      if (
+        isAsyncPoll &&
+        !/\/chat\/[^/?#]+/.test(String(location.pathname || '')) &&
+        !isDoubaoGeneratingDom() &&
+        conversationSnapshot.turns.length === 0
+      ) {
+        return;
+      }
+      if (detail.msgId) speedState.streamMsgId = String(detail.msgId);
+      if (isAsyncPoll) speedState.isAsyncPoll = true;
+
       if (detail.type === 'start') {
         speedState.sseActive = true;
         if (speedState.phase !== 'streaming') {
@@ -8372,11 +8923,11 @@
         }
       } else if (detail.type === 'handoff') {
         speedState.sseActive = true;
-        speedState.sseHandoffUntil = performance.now() + 8000;
+        speedState.sseHandoffUntil = performance.now() + 12000;
       } else if (detail.type === 'first-token') {
         speedState.sseActive = true;
         if (speedState.phase !== 'streaming') {
-          enterStreamingState(detail.ts || performance.now());
+          enterStreamingState(detail.ts || performance.now(), detail.reqStart || 0);
         }
       } else if (detail.type === 'delta') {
         speedState.sseActive = true;
@@ -8388,7 +8939,7 @@
           enterWaitingState(detail.reqStart || nowTs);
         }
         if (speedState.phase === 'waiting') {
-          enterStreamingState(nowTs);
+          enterStreamingState(nowTs, detail.reqStart || 0);
         }
         speedState.lastDeltaMs = nowTs;
         if (!speedState.isPausedForTool) {
@@ -8399,6 +8950,18 @@
       } else if (detail.type === 'reply-end') {
         settleStream(detail.ts || performance.now());
       } else if (detail.type === 'end' || detail.type === 'error') {
+        // In Doubao Work/Slides mode, /chat/async/chunk_stream reconnects every few seconds while the stop button stays active
+        if (isAsyncPoll && isDoubaoGeneratingDom()) {
+          speedState.sseActive = false;
+          speedState.sseHandoffUntil = performance.now() + 12000;
+          if (speedState.phase === 'streaming') {
+            speedState.isPausedForTool = true;
+            startFastPollIfNeeded();
+            resetSettleIdleTimer();
+            renderCapsuleOnly();
+          }
+          return;
+        }
         if (
           detail.type === 'end' &&
           performance.now() < (speedState.sseHandoffUntil || 0) &&
@@ -8563,6 +9126,10 @@
       clearTimeout(initUpdateTimer);
       initUpdateTimer = null;
     }
+    if (initHealTimer) {
+      clearTimeout(initHealTimer);
+      initHealTimer = null;
+    }
     if (posRafId != null) {
       cancelAnimationFrame(posRafId);
       posRafId = null;
@@ -8619,6 +9186,13 @@
       initQuotaTimer = null;
       if (!tornDown) syncRuntimeMeta({ includeQuota: true, includeConversation: true });
     }, 1000);
+    // One-time self-healing ledger calibration against in-memory store ground truth (cleans pre-v2.0 async poll duplicates)
+    if (Number(ledger.repairRev || 0) < 3) {
+      initHealTimer = setTimeout(() => {
+        initHealTimer = null;
+        if (!tornDown) healLedgerWithStoreIfNeeded();
+      }, 1350);
+    }
     // Throttled background GitHub update check (every 4 hours)
     if (
       settings.autoCheckUpdate !== false &&

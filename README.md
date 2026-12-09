@@ -1,22 +1,22 @@
-# 豆包额度与上下文看板 (Doubao Context Viewer v1.9.0)
+# 豆包额度与上下文看板 (Doubao Context Viewer v2.0.0)
 
 GitHub 仓库：[https://github.com/z1251175960-cyber/doubao-context-viewer](https://github.com/z1251175960-cyber/doubao-context-viewer)
 
 参考 **Magpie** 与 `antigravity-context-viewer` 设计的**零外部依赖**豆包增强工具，同时支持 **豆包桌面端免改包 CDP 伴侣模式（Doubao.exe）** 与 **浏览器扩展模式（网页版 `doubao.com`）**。
 
-## 核心功能（v1.9.0）
+## 核心功能（v2.0.0）
 
-- **官方服务端精确上下文校准与逐轮额度消耗（`m.ext` 深度对接）**：
-  - 直接读取豆包官方下发的 `context_window_usage`（`system_prompt` / `messages` / `skills` / `tools` / `total_window_size`），200 格华夫图升级为 **5 分类精确构成（系统·技能 / 用户提问 / 助手回复 / 思考推理 / 工具·代码·附件）**，各分项总和与服务端精确 Token 100% 严格吻合，并基于服务端真实每轮增量重新校准「预计还可对话轮数」。
-  - 完整解析豆包全 16 类原生消息块（补齐 `10025` 联网搜索结果、`10083` CUA 代码执行、`10052` 附件、`10063` 本地文件、`10082` 澄清提问与 `2074` 创作产物），并在消息列表与悬停 HUD 直观呈现官方逐轮模型与额度扣减标签（`免费` / `-xx 额度`）。
-- **连续片段流式测速与工作模式工具执行心跳**：
-  - 流式测速升级为仅对连续 Token 区间（帧间隔 `≤ 700ms`）采样，彻底消除工作模式工具执行停顿后的批量恢复帧引发的瞬时 `180 t/s` 虚假毛刺，同时准确区分折叠思考块与正文并在工具块到达时即时点亮 `执行中` 状态。
-- **内存历史精确融合（`useMessageStore` + 全量 `DoubaoPC_*` IndexedDB 去重）**：
-  - 优先在主世界内原地脱敏聚合内存会话仓库的真实时间戳、模型名、逐轮字数与首包延迟（TTFT），并通过不可逆 FNV-1a 匿名哈希与本地 IndexedDB 历史无缝去重融合，彻底告别单一 `420 tok/轮` 粗估。
-- **工作模式底栏内嵌 `slim` 档位与 `400×600` 窄窗零溢出**：
-  - `measureComposerToolbarSlot` 改为严格锚定输入框底栏高度带（免疫多行输入增高）并新增 `tier-slim` 紧凑档位，在工作模式 186px 窄间隙中同时保留实时状态灯、官方额度余量与上下文进度；小窗（`doubao-launcher`）全部 4 个主标签页及 3 个统计子视图（含实时明细表）均实现横向零溢出。
-- **跨窗口认证同步（`doubao-chat` ↔ `doubao-launcher`）与可选深度思考导出**：
-  - 本地守护服务 `/api/sync-state`（受随机 `X-DBCV-Token` 保护）自动双向同步脱敏账本与设置；支持导出 Markdown / 单文件 HTML / 排版 PDF（可选附带 `<details>` 深度思考与工具执行摘要），内置 GitHub 一键检查更新与热重载。
+- **异步任务 / PPT 工作流稳态引擎与账本自愈（`HOOK_VERSION = 8`）**：
+  - 针对豆包工作模式 / Office Slides 长任务中频繁重连的 `/chat/async/chunk_stream` 异步子流，新增 `isAsyncPoll` 与 `msgId` 跟踪及全局 `turnHash` 幂等更新，彻底消除单轮长任务被重复记账、`waitStartMs` 残留导致假 `118s` 首字延迟以及空闲小窗（`doubao-launcher`）被背景流误触卡在「计算中」的问题。
+  - 自动过滤重新生成废弃分支（`regen_active === false` / `status === 2, 3`），确保上下文统计与 Markdown / HTML / PDF 导出仅保留当前有效对话分支；内置跨窗 `repairRev` 账本自愈机制，自动清洗历史重复轮次与异常延迟。
+- **自动上下文压缩检测（`自动压缩 ×N`）与逐轮官方遥测详情抽屉**：
+  - 在「本会话增长」Sparkline 上自动检测并标注豆包服务端触发的上下文自动压缩节点（如 `206.1K → 60.5K`），汇总释放 Token 规模。
+  - 「消息构成明细」支持点击 `详情` 原地展开逐轮官方遥测抽屉，直观查看该轮的官方上下文拆解（系统 / 消息 / 工具）、实际调用模型、首包延迟、工具步数、官方额度扣减及可一键复制的深度思考预览。
+  - 新增全局快捷键 **`Alt+D`** 随时呼出/收起看板，并在分屏（如 Office Slides 侧栏）及 `400×600` 窄窗下自适应切换紧凑悬浮胶囊。
+- **官方服务端精确上下文校准与 5 分类 200 格华夫图**：
+  - 直接读取豆包官方 `m.ext.context_window_usage`（`system_prompt` / `messages` / `skills` / `tools` / `total_window_size`）、`commerce_model_data_v1`、`commerce_usage_data_v1` 与 `tea_tags_time_cost`，完整解析全 16 类消息块，200 格华夫图精确呈现「系统·技能 / 用户提问 / 助手回复 / 思考推理 / 工具·代码·附件」。
+- **流光 Bento 多维统计看板与内存历史精确融合**：
+  - `◈ 总览趋势` / `◎ 模型与价值`（含官方实扣额度与 API 等价折算）/ `≡ 实时明细` 三视图架构，融合内存 `useMessageStore` 真实逐条遥测与全量 `DoubaoPC_*` IndexedDB 匿名去重历史；支持跨窗认证同步（`/api/sync-state`）、工作模式底栏 `tier-slim` 内嵌及 GitHub 一键热更新。
 
 ---
 
