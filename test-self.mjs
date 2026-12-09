@@ -11,13 +11,13 @@ const require = createRequire(import.meta.url);
 const manifestPath = path.join(__dirname, 'manifest.json');
 const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 assert.equal(manifest.manifest_version, 3);
-assert.equal(manifest.version, '1.5.0');
+assert.equal(manifest.version, '1.6.0');
 assert.ok(manifest.name.includes('豆包'));
 assert.ok(manifest.homepage_url.includes('z1251175960-cyber/doubao-context-viewer'));
 
 const pkgPath = path.join(__dirname, 'package.json');
 const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-assert.equal(pkg.version, '1.5.0');
+assert.equal(pkg.version, '1.6.0');
 
 const fileRefs = new Set([
   manifest.action?.default_popup,
@@ -45,10 +45,12 @@ for (const size of [16, 48, 128]) {
 
 // 3. Test real content.js pure helpers (semver, tokenizer, cleaner, Magpie quota/waffle/headroom, exporters)
 const helpers = require('./content.js');
-assert.equal(helpers.VERSION, '1.5.0');
+assert.equal(helpers.VERSION, '1.6.0');
 assert.equal(helpers.GITHUB_REPO, 'z1251175960-cyber/doubao-context-viewer');
 assert.equal(helpers.DEFAULT_SETTINGS.contextBudget, 'auto');
 assert.equal(helpers.DEFAULT_SETTINGS.quotaDisplayMode, 'left');
+assert.equal(helpers.DEFAULT_SETTINGS.heatmapPalette, 'emerald');
+assert.equal(helpers.DEFAULT_SETTINGS.usageScope, 'merged');
 assert.equal(helpers.DEFAULT_SETTINGS.autoCheckUpdate, true);
 
 // 3a. Test compareSemver
@@ -229,7 +231,62 @@ assert.equal(helpers.cleanMessageText(null), '');
   assert.equal(hr, 10);
 }
 
-// 3g. Test Markdown and HTML export (v1.5.0 & modelName)
+// 3g. Test v1.6.0 model resolution, API reference cost, monotone wave spline & donut geometry
+{
+  assert.equal(helpers.resolveDoubaoModelName('person-deepseek-v4-1-flash-261017'), 'DeepSeek V4.1 Flash');
+  assert.equal(helpers.resolveDoubaoModelName('person-kimi-k3-1-pro-261111'), 'Kimi K3.1 Pro');
+  assert.equal(helpers.resolveDoubaoModelName('person-mimo-v2-6-flash'), 'MiMo V2.6 Flash');
+  assert.equal(helpers.resolveDoubaoModelName('person-qwen4-max'), 'Qwen 4 Max');
+  assert.equal(helpers.resolveDoubaoModelName('3'), '豆包 专家');
+  assert.equal(helpers.resolveDoubaoModelName('seed-lite-7b'), '豆包 2.1 Lite');
+  assert.equal(
+    helpers.resolveDoubaoModelName('3', [{ key: '3', name: '目录自定义名' }]),
+    '目录自定义名'
+  );
+  assert.equal(helpers.resolveDoubaoModelName(''), '豆包默认模型');
+
+  const dsCost = helpers.estimateApiReferenceCny('DeepSeek V4.1 Flash', 1000000);
+  assert.equal(dsCost.ratePer1M, 2.5);
+  assert.equal(dsCost.cny, 2.5);
+  const qwenCost = helpers.estimateApiReferenceCny('Qwen 4 Max', 500000);
+  assert.equal(qwenCost.ratePer1M, 12.0);
+  assert.equal(qwenCost.cny, 6.0);
+  assert.equal(helpers.estimateApiReferenceCny('DeepSeek V4.1 Flash', 0).cny, 0);
+  assert.equal(helpers.formatCny(0), '¥0.00');
+  assert.equal(helpers.formatCny(0.002), '¥<0.01');
+  assert.equal(helpers.formatCny(1.234), '¥1.23');
+
+  // Monotone cubic Hermite clamping check: zero baseline followed by sharp spike must NEVER dip below baselineY
+  const wave = helpers.buildSmoothWavePaths([0, 0, 0, 12000], 640, 156, { l: 38, r: 14, t: 16, b: 22 });
+  assert.ok(wave.linePath.startsWith('M') && wave.linePath.includes('C'));
+  assert.ok(wave.areaPath.endsWith('Z'));
+  const yCoords = Array.from(wave.linePath.matchAll(/,(-?\d+(?:\.\d+)?)/g)).map((m) => Number(m[1]));
+  assert.ok(yCoords.length >= 4);
+  for (const y of yCoords) {
+    assert.ok(y <= wave.baselineY + 0.01, `Bezier control/point Y=${y} overshot baselineY=${wave.baselineY}`);
+    assert.ok(y >= 16 - 0.01, `Bezier control/point Y=${y} overshot top pad=16`);
+  }
+
+  // Donut segments sum to 100% and return valid stroke-dasharray / stroke-dashoffset
+  const donut = helpers.computeDonutSegments(
+    [
+      { name: 'DeepSeek V4.1 Flash', value: 6200, color: '#818cf8' },
+      { name: 'Qwen 4 Max', value: 2800, color: '#38bdf8' },
+      { name: '豆包 专家', value: 1000, color: '#34d399' },
+    ],
+    42
+  );
+  assert.equal(donut.total, 10000);
+  assert.equal(donut.segments.length, 3);
+  assert.equal(
+    donut.segments.reduce((s, seg) => s + seg.pct, 0),
+    100
+  );
+  assert.ok(donut.segments[0].dashArray.includes(' '));
+  assert.equal(donut.segments[0].dashOffset, 0);
+}
+
+// 3h. Test Markdown and HTML export (v1.6.0 & modelName)
 const sampleTurns = [
   { role: 'user', text: '请介绍一下你自己', chars: 8, tokens: 6 },
   { role: 'assistant', text: '你好！我是豆包。\n\n我可以帮你写代码、查资料和总结文档。', chars: 29, tokens: 20 },
@@ -246,7 +303,7 @@ const md = helpers.buildMarkdownExport(sampleTurns, {
 });
 assert.ok(md.includes('# 测试对话'));
 assert.ok(md.includes('DeepSeek V4.1 Flash · 最高 · 300K'));
-assert.ok(md.includes('Doubao Context Viewer v1.5.0'));
+assert.ok(md.includes('Doubao Context Viewer v1.6.0'));
 
 const html = helpers.buildHtmlExport(sampleTurns, {
   title: '测试<XSS>对话',
@@ -257,6 +314,6 @@ const html = helpers.buildHtmlExport(sampleTurns, {
   totalTokens: 26,
 });
 assert.ok(html.includes('测试&lt;XSS&gt;对话'));
-assert.ok(html.includes('Generated by Doubao Context Viewer v1.5.0'));
+assert.ok(html.includes('Generated by Doubao Context Viewer v1.6.0'));
 
-console.log('ALL SELF TESTS PASSED (v1.5.0 manifest/package, semver, icons, tokenizer, cleanMessageText, Magpie quota/pace/waffle/headroom, Markdown/HTML export)');
+console.log('ALL SELF TESTS PASSED (v1.6.0 manifest/package, semver, icons, tokenizer, cleanMessageText, Magpie quota/pace/waffle/headroom, Bento analytics/wave/donut/cost, Markdown/HTML export)');

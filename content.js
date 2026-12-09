@@ -1,5 +1,5 @@
 ((rootGlobal) => {
-  const VERSION = '1.5.0';
+  const VERSION = '1.6.0';
   const GITHUB_REPO = 'z1251175960-cyber/doubao-context-viewer';
   const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO}`;
   const GITHUB_API_LATEST = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
@@ -13,6 +13,8 @@
     contextBudget: 'auto',
     contextBudgetUserSet: false,
     quotaDisplayMode: 'left',
+    heatmapPalette: 'emerald',
+    usageScope: 'merged',
     autoCheckUpdate: true,
     theme: 'auto',
     exportUserLabel: '我',
@@ -809,6 +811,247 @@
 </html>`;
   }
 
+  // --- v1.6.0 Pure Analytics, Model Resolution, Cost & SVG Geometry Helpers ---
+  const BUILTIN_MODEL_KEY_MAP = {
+    '0': '豆包 快速',
+    '3': '豆包 专家',
+    '4': '豆包 2.1 Turbo',
+    '5': '豆包 2.1 Pro',
+    '9': '工作 · 自动',
+    'seed-lite-7b': '豆包 2.1 Lite',
+  };
+
+  function resolveDoubaoModelName(rawKey, catalog = null) {
+    if (rawKey === null || rawKey === undefined || rawKey === '') return '豆包默认模型';
+    const keyStr = String(rawKey).trim();
+    if (!keyStr) return '豆包默认模型';
+
+    if (Array.isArray(catalog)) {
+      const hit = catalog.find((item) => item && String(item.key) === keyStr && item.name);
+      if (hit) return String(hit.name).trim();
+    }
+
+    if (BUILTIN_MODEL_KEY_MAP[keyStr]) return BUILTIN_MODEL_KEY_MAP[keyStr];
+
+    // Strip leading "person-" and trailing 6-digit release date stamp (e.g. -261017)
+    if (/^person-/i.test(keyStr) || /[a-z]/i.test(keyStr)) {
+      let slug = keyStr
+        .replace(/^person-/i, '')
+        .replace(/[-_]\d{6,8}$/, '')
+        .trim();
+      if (!slug) return '豆包默认模型';
+
+      // Merge dotted version numbers: v4-1 -> V4.1, k3-1 -> K3.1, 5-4 -> 5.4, 2-6 -> 2.6
+      slug = slug
+        .replace(/\b([vk])(\d+)-(\d+)\b/gi, (_, p, a, b) => `${p.toUpperCase()}${a}.${b}`)
+        .replace(/\b(\d+)-(\d+)\b/g, '$1.$2')
+        .replace(/\bqwen(\d+(?:\.\d+)?)\b/gi, 'Qwen $1')
+        .replace(/\bglm(\d+(?:\.\d+)?)\b/gi, 'GLM $1');
+
+      const tokenMap = {
+        deepseek: 'DeepSeek',
+        kimi: 'Kimi',
+        qwen: 'Qwen',
+        glm: 'GLM',
+        mimo: 'MiMo',
+        claude: 'Claude',
+        gpt: 'GPT',
+        gemini: 'Gemini',
+        doubao: '豆包',
+        seed: 'Seed',
+        flash: 'Flash',
+        pro: 'Pro',
+        max: 'Max',
+        turbo: 'Turbo',
+        lite: 'Lite',
+        mini: 'Mini',
+        ultra: 'Ultra',
+        plus: 'Plus',
+        r1: 'R1',
+      };
+
+      const formatted = slug
+        .split(/[-_\s]+/)
+        .filter(Boolean)
+        .map((tok) => {
+          const low = tok.toLowerCase();
+          if (tokenMap[low]) return tokenMap[low];
+          if (/^[vk]\d/i.test(tok)) return tok.toUpperCase();
+          if (/^\d/.test(tok)) return tok;
+          return tok.charAt(0).toUpperCase() + tok.slice(1);
+        })
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      return formatted || '豆包默认模型';
+    }
+
+    return '豆包默认模型';
+  }
+
+  function estimateApiReferenceCny(modelName, tokens) {
+    const tok = Math.max(0, Number(tokens || 0));
+    const low = String(modelName || '').toLowerCase();
+    let ratePer1M = 3.5;
+
+    if (low.includes('qwen') && low.includes('max')) {
+      ratePer1M = 12.0;
+    } else if (low.includes('kimi') && (low.includes('pro') || low.includes('k3') || low.includes('k2'))) {
+      ratePer1M = 12.0;
+    } else if (low.includes('glm') && !low.includes('flash') && (low.includes('5') || low.includes('4') || low.includes('pro'))) {
+      ratePer1M = 8.0;
+    } else if (low.includes('deepseek') && (low.includes('r1') || low.includes('pro'))) {
+      ratePer1M = 6.0;
+    } else if (low.includes('deepseek')) {
+      ratePer1M = 2.5;
+    } else if (low.includes('mimo')) {
+      ratePer1M = 2.0;
+    } else if (low.includes('专家') || low.includes('2.1 pro') || low.includes('工作')) {
+      ratePer1M = 4.5;
+    } else if (low.includes('turbo')) {
+      ratePer1M = 2.2;
+    } else if (low.includes('lite') || low.includes('快速') || low.includes('flash')) {
+      ratePer1M = 1.2;
+    }
+
+    return {
+      cny: (tok / 1000000) * ratePer1M,
+      ratePer1M,
+    };
+  }
+
+  function formatCny(amount) {
+    const v = Number(amount || 0);
+    if (!Number.isFinite(v) || v <= 0) return '¥0.00';
+    if (v < 0.01) return '¥<0.01';
+    if (v < 10) return `¥${v.toFixed(2)}`;
+    if (v < 100) return `¥${v.toFixed(1)}`;
+    return `¥${Math.round(v).toLocaleString('en-US')}`;
+  }
+
+  // Monotone cubic Hermite (Fritsch-Carlson) SVG Bezier path generator — guarantees zero overshoot below baseline
+  function buildSmoothWavePaths(values, width = 640, height = 156, pad = { l: 38, r: 14, t: 16, b: 22 }) {
+    const vals = Array.isArray(values) && values.length > 0 ? values.map((v) => Math.max(0, Number(v || 0))) : [0];
+    const plotW = Math.max(10, width - pad.l - pad.r);
+    const plotH = Math.max(10, height - pad.t - pad.b);
+    const baselineY = pad.t + plotH;
+    const rawMax = Math.max(...vals, 0);
+    const maxVal = rawMax > 0 ? rawMax * 1.12 : 100;
+    const n = vals.length;
+
+    const points = vals.map((val, i) => {
+      const x = n === 1 ? pad.l + plotW / 2 : pad.l + (i / (n - 1)) * plotW;
+      const ratio = rawMax > 0 ? val / maxVal : 0;
+      const y = baselineY - ratio * plotH;
+      return { x: Number(x.toFixed(2)), y: Number(y.toFixed(2)), val };
+    });
+
+    if (n === 1) {
+      const p = points[0];
+      const linePath = `M${pad.l.toFixed(2)},${p.y.toFixed(2)} L${(pad.l + plotW).toFixed(2)},${p.y.toFixed(2)}`;
+      const areaPath = `${linePath} L${(pad.l + plotW).toFixed(2)},${baselineY.toFixed(2)} L${pad.l.toFixed(2)},${baselineY.toFixed(2)} Z`;
+      return { linePath, areaPath, points, maxVal: rawMax || 100, baselineY };
+    }
+
+    // Secant slopes d[k] and Fritsch-Carlson monotone tangents m[k]
+    const d = [];
+    const h = [];
+    for (let i = 0; i < n - 1; i++) {
+      const dx = Math.max(0.0001, points[i + 1].x - points[i].x);
+      h.push(dx);
+      d.push((points[i + 1].y - points[i].y) / dx);
+    }
+
+    const m = new Array(n).fill(0);
+    m[0] = d[0];
+    m[n - 1] = d[n - 2];
+    for (let i = 1; i < n - 1; i++) {
+      if (d[i - 1] * d[i] <= 0) {
+        m[i] = 0;
+      } else {
+        const w1 = 2 * h[i] + h[i - 1];
+        const w2 = h[i] + 2 * h[i - 1];
+        m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i]);
+      }
+    }
+
+    for (let i = 0; i < n - 1; i++) {
+      if (d[i] === 0) {
+        m[i] = 0;
+        m[i + 1] = 0;
+      } else {
+        const alpha = m[i] / d[i];
+        const beta = m[i + 1] / d[i];
+        const s = alpha * alpha + beta * beta;
+        if (s > 9) {
+          const tau = 3 / Math.sqrt(s);
+          m[i] = tau * alpha * d[i];
+          m[i + 1] = tau * beta * d[i];
+        }
+      }
+    }
+
+    const clampY = (y) => Math.max(pad.t, Math.min(baselineY, y));
+    let linePath = `M${points[0].x.toFixed(2)},${points[0].y.toFixed(2)}`;
+    for (let i = 0; i < n - 1; i++) {
+      const p0 = points[i];
+      const p1 = points[i + 1];
+      const dx = h[i] / 3;
+      const cp1x = p0.x + dx;
+      const cp1y = clampY(p0.y + m[i] * dx);
+      const cp2x = p1.x - dx;
+      const cp2y = clampY(p1.y - m[i + 1] * dx);
+      linePath += ` C${cp1x.toFixed(2)},${cp1y.toFixed(2)} ${cp2x.toFixed(2)},${cp2y.toFixed(2)} ${p1.x.toFixed(2)},${p1.y.toFixed(2)}`;
+    }
+    const areaPath = `${linePath} L${points[n - 1].x.toFixed(2)},${baselineY.toFixed(2)} L${points[0].x.toFixed(2)},${baselineY.toFixed(2)} Z`;
+
+    return { linePath, areaPath, points, maxVal: rawMax || 100, baselineY };
+  }
+
+  function computeDonutSegments(items, radius = 42) {
+    const clean = (Array.isArray(items) ? items : [])
+      .map((it) => ({
+        name: String(it?.name || ''),
+        value: Math.max(0, Number(it?.value || 0)),
+        color: String(it?.color || 'var(--c1)'),
+      }))
+      .filter((it) => it.value > 0);
+    const total = clean.reduce((sum, it) => sum + it.value, 0);
+    const circumference = Number((2 * Math.PI * radius).toFixed(3));
+    if (total <= 0 || clean.length === 0) {
+      return { total: 0, circumference, segments: [] };
+    }
+
+    const gap = clean.length > 1 ? Math.min(2.6, circumference * 0.012) : 0;
+    let accum = 0;
+    const rawPcts = clean.map((it) => (it.value / total) * 100);
+    const floorPcts = rawPcts.map((p) => Math.floor(p));
+    let rem = 100 - floorPcts.reduce((s, p) => s + p, 0);
+    const order = rawPcts
+      .map((p, idx) => [p - Math.floor(p), idx])
+      .sort((a, b) => b[0] - a[0]);
+    for (let i = 0; rem > 0 && order.length; i = (i + 1) % order.length, rem--) {
+      floorPcts[order[i][1]] += 1;
+    }
+
+    const segments = clean.map((it, idx) => {
+      const share = it.value / total;
+      const arcLen = Math.max(1.5, share * circumference - gap);
+      const dashOffset = Number((-accum).toFixed(3));
+      accum += share * circumference;
+      return {
+        name: it.name,
+        value: it.value,
+        pct: floorPcts[idx],
+        color: it.color,
+        dashArray: `${arcLen.toFixed(3)} ${(circumference - arcLen).toFixed(3)}`,
+        dashOffset,
+      };
+    });
+
+    return { total, circumference, segments };
+  }
+
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     if (typeof module !== 'undefined' && module.exports) {
       module.exports = {
@@ -824,6 +1067,11 @@
         computeQuotaView,
         allocateWaffleCells,
         computeHeadroomTurns,
+        resolveDoubaoModelName,
+        estimateApiReferenceCny,
+        formatCny,
+        buildSmoothWavePaths,
+        computeDonutSegments,
         buildMarkdownExport,
         buildHtmlExport,
       };
@@ -861,6 +1109,7 @@
   let ledger = {
     daily: {},
     models: {},
+    recent: [],
     totalTurns: 0,
     totalTokens: 0,
     totalChars: 0,
@@ -869,6 +1118,15 @@
     peakTps: 0,
     ttftSum: 0,
     ttftCount: 0,
+  };
+
+  let idbHistoryState = {
+    loaded: false,
+    loading: false,
+    lastSyncMs: 0,
+    daily: {},
+    totalConvs: 0,
+    activeDays: 0,
   };
 
   let currentRoute = `${location.pathname}${location.search}`;
@@ -979,9 +1237,11 @@
   let inlineSlotState = { active: false, tier: 'full', maxWidth: 0 };
   let ctxFilterTab = 'all';
   let ctxShowAll = false;
-  let usageRange = '7d';
-  let usageChartMode = 'daily';
+  let usageRange = '30d';
+  let usageSubView = 'overview';
+  let usageVisualType = 'wave';
   let usageMetric = 'tokens';
+  let feedModelFilter = 'all';
   let selectedHeatmapDay = null;
   let hoveredBarIdx = null;
   let clearConfirmArmed = false;
@@ -1010,6 +1270,14 @@
       merged.quotaDisplayMode = 'left';
       migrated = true;
     }
+    if (!['emerald', 'violet', 'ocean', 'amber', 'rose'].includes(merged.heatmapPalette)) {
+      merged.heatmapPalette = 'emerald';
+      migrated = true;
+    }
+    if (!['merged', 'measured'].includes(merged.usageScope)) {
+      merged.usageScope = 'merged';
+      migrated = true;
+    }
     return { settings: merged, migrated };
   }
 
@@ -1029,6 +1297,7 @@
         ledger = {
           daily: {},
           models: {},
+          recent: [],
           totalTurns: 0,
           totalTokens: 0,
           totalChars: 0,
@@ -1039,6 +1308,7 @@
           ttftCount: 0,
           ...JSON.parse(ledgerRaw),
         };
+        if (!Array.isArray(ledger.recent)) ledger.recent = [];
       }
     } catch {}
     if (hasChromeStorage()) {
@@ -1053,6 +1323,7 @@
           ledger = {
             daily: {},
             models: {},
+            recent: [],
             totalTurns: 0,
             totalTokens: 0,
             totalChars: 0,
@@ -1063,6 +1334,7 @@
             ttftCount: 0,
             ...res[LEDGER_KEY],
           };
+          if (!Array.isArray(ledger.recent)) ledger.recent = [];
         }
       } catch {}
     }
@@ -1245,13 +1517,22 @@
     entry.hourly[hourKey] = (entry.hourly[hourKey] || 0) + turnTokens;
 
     if (!entry.models) entry.models = {};
-    const dm = entry.models[modelName] || { turns: 0, tokens: 0, chars: 0, tpsSum: 0, tpsCount: 0 };
+    const dm = entry.models[modelName] || {
+      turns: 0,
+      tokens: 0,
+      chars: 0,
+      tpsSum: 0,
+      tpsCount: 0,
+      ttftSum: 0,
+      ttftCount: 0,
+    };
     dm.turns = (dm.turns || 0) + 1;
     dm.tokens = (dm.tokens || 0) + turnTokens;
     dm.chars = (dm.chars || 0) + turnChars;
 
     const tpsVal = Number(meta.tps);
-    if (Number.isFinite(tpsVal) && tpsVal > 0 && tpsVal < 2000) {
+    const validTps = Number.isFinite(tpsVal) && tpsVal > 0 && tpsVal < 2000;
+    if (validTps) {
       entry.tpsSum = (entry.tpsSum || 0) + tpsVal;
       entry.tpsCount = (entry.tpsCount || 0) + 1;
       entry.peakTps = Math.max(entry.peakTps || 0, tpsVal);
@@ -1261,30 +1542,56 @@
       ledger.tpsCount = (ledger.tpsCount || 0) + 1;
       ledger.peakTps = Math.max(ledger.peakTps || 0, tpsVal);
     }
-    entry.models[modelName] = dm;
 
     const ttftVal = Number(meta.ttftSec);
-    if (Number.isFinite(ttftVal) && ttftVal > 0 && ttftVal < 120) {
+    const validTtft = Number.isFinite(ttftVal) && ttftVal > 0 && ttftVal < 120;
+    if (validTtft) {
       entry.ttftSum = (entry.ttftSum || 0) + ttftVal;
       entry.ttftCount = (entry.ttftCount || 0) + 1;
+      dm.ttftSum = (dm.ttftSum || 0) + ttftVal;
+      dm.ttftCount = (dm.ttftCount || 0) + 1;
       ledger.ttftSum = (ledger.ttftSum || 0) + ttftVal;
       ledger.ttftCount = (ledger.ttftCount || 0) + 1;
     }
+    entry.models[modelName] = dm;
 
     ledger.daily[key] = entry;
     ledger.totalTurns = (ledger.totalTurns || 0) + 1;
     ledger.totalTokens = (ledger.totalTokens || 0) + turnTokens;
     ledger.totalChars = (ledger.totalChars || 0) + turnChars;
 
-    const lm = ledger.models[modelName] || { turns: 0, tokens: 0, chars: 0, tpsSum: 0, tpsCount: 0 };
+    const lm = ledger.models[modelName] || {
+      turns: 0,
+      tokens: 0,
+      chars: 0,
+      tpsSum: 0,
+      tpsCount: 0,
+      ttftSum: 0,
+      ttftCount: 0,
+    };
     lm.turns = (lm.turns || 0) + 1;
     lm.tokens = (lm.tokens || 0) + turnTokens;
     lm.chars = (lm.chars || 0) + turnChars;
-    if (Number.isFinite(tpsVal) && tpsVal > 0 && tpsVal < 2000) {
+    if (validTps) {
       lm.tpsSum = (lm.tpsSum || 0) + tpsVal;
       lm.tpsCount = (lm.tpsCount || 0) + 1;
     }
+    if (validTtft) {
+      lm.ttftSum = (lm.ttftSum || 0) + ttftVal;
+      lm.ttftCount = (lm.ttftCount || 0) + 1;
+    }
     ledger.models[modelName] = lm;
+
+    if (!Array.isArray(ledger.recent)) ledger.recent = [];
+    ledger.recent.unshift({
+      ts: now.getTime(),
+      model: modelName,
+      tokens: turnTokens,
+      chars: turnChars,
+      tps: validTps ? Number(tpsVal.toFixed(1)) : null,
+      ttft: validTtft ? Number(ttftVal.toFixed(2)) : null,
+    });
+    if (ledger.recent.length > 60) ledger.recent.length = 60;
     saveLedger();
   }
 
@@ -2242,8 +2549,8 @@
         padding: 16px;
       }
       .modal {
-        width: min(760px, 95vw);
-        max-height: min(730px, 91vh);
+        width: min(820px, 95vw);
+        max-height: min(760px, 92vh);
         background: var(--bg);
         border: 1px solid var(--line);
         border-radius: 16px;
@@ -2264,7 +2571,7 @@
       .brand-title {
         display: flex;
         align-items: center;
-        gap: 8px;
+        gap: 7px;
         font-size: 13.5px;
         font-weight: 600;
         letter-spacing: -0.01em;
@@ -2289,16 +2596,25 @@
         height: 22px;
         padding: 0 8px;
         border-radius: 999px;
-        border: 1px solid color-mix(in srgb, var(--green) 42%, transparent);
-        background: var(--green-soft);
-        color: var(--green);
-        font-size: 11px;
-        font-weight: 600;
+        border: 1px solid var(--line);
+        background: var(--pill);
+        color: var(--fg-2);
+        font-size: 10.5px;
+        font-weight: 500;
         cursor: pointer;
         font-family: inherit;
         white-space: nowrap;
+        transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease, filter 0.14s ease;
       }
-      .head-update-pill:hover { filter: brightness(1.08); }
+      .head-update-pill:hover { border-color: var(--accent); color: var(--fg); background: var(--pill-hover); }
+      .head-update-pill.has-new {
+        border-color: color-mix(in srgb, var(--green) 46%, transparent);
+        background: var(--green-soft);
+        color: var(--green);
+        font-weight: 600;
+      }
+      .head-update-pill.has-new:hover { filter: brightness(1.08); }
+      .head-update-pill.checking svg { animation: dbcvSpin 0.8s linear infinite; }
       .modal-head .grow { flex: 1; }
       .close-btn {
         border: 1px solid var(--line);
@@ -2788,13 +3104,43 @@
       }
       .ctx-more:hover { text-decoration: underline; }
 
-      /* Magpie 5-Column Unified Ledger KPI Strip (.led-strip) */
-      .usage-toolbar {
+      /* v1.6.0 Aurora Bento Multi-View Usage Analytics */
+      .u-topbar {
         display: flex;
         align-items: center;
         justify-content: space-between;
         flex-wrap: wrap;
         gap: 8px;
+      }
+      .u-topbar-right {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .u-scope-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 26px;
+        padding: 0 10px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: var(--card);
+        color: var(--fg-2);
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+        font-family: inherit;
+        white-space: nowrap;
+        transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+      }
+      .u-scope-btn:hover { border-color: var(--accent); color: var(--fg); }
+      .u-scope-btn.merged {
+        border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
+        background: color-mix(in srgb, var(--accent) 13%, var(--card));
+        color: var(--accent);
+        font-weight: 600;
       }
       .range-badge {
         font-size: 11px;
@@ -2804,33 +3150,97 @@
         background: var(--card);
         border: 1px solid var(--line);
       }
-      .led-strip {
+
+      /* 4 Glowing Bento Hero Cards */
+      .u-hero-grid {
         display: grid;
-        grid-template-columns: repeat(5, minmax(0, 1fr));
-        background: var(--card);
-        border: 1px solid var(--line);
-        border-radius: 12px;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 9px;
         font-variant-numeric: tabular-nums;
       }
-      @media (max-width: 640px) {
-        .led-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      @media (max-width: 680px) {
+        .u-hero-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       }
-      .led-strip .blk { min-width: 0; padding: 9px 12px; }
-      .led-strip .blk + .blk { border-left: 1px solid var(--line-2); }
-      .led-strip .k { display: block; font-size: 11px; color: var(--muted); }
-      .led-strip .v {
-        display: block;
-        margin-top: 2px;
-        font-size: 18px;
-        font-weight: 650;
-        letter-spacing: -0.02em;
-        line-height: 1.2;
+      .u-hero {
+        --hero-c: #818cf8;
+        position: relative;
+        overflow: hidden;
+        border-radius: 13px;
+        padding: 11px 12px 10px;
+        background:
+          radial-gradient(120% 90% at 100% 0%, color-mix(in srgb, var(--hero-c) 17%, transparent) 0%, transparent 62%),
+          linear-gradient(180deg, color-mix(in srgb, var(--hero-c) 7%, var(--card)) 0%, var(--card) 74%);
+        border: 1px solid color-mix(in srgb, var(--hero-c) 24%, var(--line));
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        min-width: 0;
+        transition: border-color 0.16s ease, transform 0.16s ease;
+      }
+      .light .u-hero {
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 1px 3px rgba(15, 23, 42, 0.05);
+      }
+      .u-hero:hover { border-color: color-mix(in srgb, var(--hero-c) 52%, var(--line)); }
+      .u-hero-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      .u-hero-label { font-size: 11px; color: var(--fg-2); font-weight: 500; white-space: nowrap; }
+      .u-hero-ico {
+        width: 22px;
+        height: 22px;
+        border-radius: 7px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        background: color-mix(in srgb, var(--hero-c) 16%, transparent);
+        color: var(--hero-c);
+        flex: none;
+      }
+      .u-hero-mid {
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        gap: 6px;
+        min-height: 27px;
+      }
+      .u-hero-val {
+        font-size: 20px;
+        font-weight: 700;
+        letter-spacing: -0.025em;
+        line-height: 1.08;
         color: var(--fg);
+        white-space: nowrap;
       }
-      .led-strip .v.good { color: var(--green); }
-      .led-strip .sub {
-        display: block;
-        margin-top: 3px;
+      .u-hero-chip {
+        font-size: 10px;
+        font-weight: 600;
+        padding: 2px 6px;
+        border-radius: 999px;
+        background: color-mix(in srgb, var(--hero-c) 16%, transparent);
+        color: var(--hero-c);
+        white-space: nowrap;
+      }
+      .u-hero-spark { width: 56px; height: 22px; flex: none; display: block; overflow: visible; }
+      .u-speed-meter {
+        display: inline-flex;
+        align-items: flex-end;
+        gap: 2.5px;
+        height: 16px;
+        padding-bottom: 2px;
+        flex: none;
+      }
+      .u-speed-meter > i {
+        width: 3.5px;
+        border-radius: 2px;
+        background: var(--k-free);
+        transition: background 0.2s ease;
+      }
+      .u-speed-meter > i.on { background: var(--hero-c); }
+      .u-hero-sub {
         font-size: 10.5px;
         color: var(--muted);
         white-space: nowrap;
@@ -2838,11 +3248,17 @@
         text-overflow: ellipsis;
       }
 
-      .panel-card {
+      /* Bento Panel Card */
+      .panel-card, .u-bento-card {
         background: var(--card);
         border: 1px solid var(--line);
-        border-radius: 12px;
+        border-radius: 13px;
         padding: 12px 14px;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+        font-variant-numeric: tabular-nums;
+      }
+      .light .panel-card, .light .u-bento-card {
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
       }
       .panel-head {
         display: flex;
@@ -2858,70 +3274,170 @@
         display: flex;
         align-items: center;
         gap: 8px;
+        min-width: 0;
       }
       .detail-pill {
         font-size: 11px;
         color: var(--accent);
         background: var(--accent-soft);
-        padding: 1px 8px;
+        padding: 2px 9px;
         border-radius: 999px;
         font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 340px;
       }
-      .trend-svg { width: 100%; height: 124px; display: block; overflow: visible; }
-      .trend-bar { cursor: pointer; }
-      .trend-bar-visual.bar-active {
-        stroke: var(--fg);
-        stroke-width: 1.4;
-        filter: brightness(1.12);
-      }
-      .trend-bar-visual.bar-active-zero {
-        stroke: var(--muted);
-        stroke-width: 1;
-        stroke-opacity: 0.45;
-      }
+      .trend-svg { width: 100%; height: 138px; display: block; overflow: visible; }
+      .wave-hit, .trend-bar { cursor: pointer; }
+      .trend-bar-visual.bar-active { filter: brightness(1.18); }
+      .trend-bar-visual.bar-dim { opacity: 0.55; }
 
-      .analytics-split {
+      /* 24H Polar Radial Clock Layout */
+      .u-clock-wrap {
         display: grid;
-        grid-template-columns: 1.28fr 1fr;
-        gap: 12px;
+        grid-template-columns: 184px minmax(0, 1fr);
+        gap: 14px;
+        align-items: center;
+        min-height: 138px;
       }
-      @media (max-width: 620px) { .analytics-split { grid-template-columns: 1fr; } }
-      .hm-legend { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--muted); }
-      .hm-swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
-      .hm-week-head {
-        display: grid;
-        grid-template-columns: repeat(7, 1fr);
-        gap: 4px;
-        margin-bottom: 4px;
-        text-align: center;
-        font-size: 10px;
-        color: var(--muted);
-      }
-      .hm-grid-cal { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
-      .hm-sq {
-        aspect-ratio: 1 / 1;
-        min-height: 20px;
-        max-height: 24px;
-        border-radius: 5px;
-        border: 1px solid var(--line-2);
+      @media (max-width: 600px) { .u-clock-wrap { grid-template-columns: 1fr; } }
+      .u-clock-svg-box {
         display: flex;
         align-items: center;
         justify-content: center;
-        font-size: 10px;
-        color: var(--muted);
-        cursor: pointer;
-        font-variant-numeric: tabular-nums;
-        transition: transform 0.1s ease, border-color 0.1s ease;
       }
-      .hm-sq:hover { transform: scale(1.06); border-color: var(--accent); }
-      .hm-sq.hm-today { box-shadow: inset 0 0 0 1.5px var(--accent); font-weight: 700; }
-      .hm-sq.hm-selected { outline: 2px solid var(--fg); outline-offset: -1px; }
-      .hm-sq.hm-future { background: transparent; border-style: dashed; opacity: 0.3; pointer-events: none; }
-      .hm-0 { background: var(--k-free); }
-      .hm-1 { background: color-mix(in srgb, var(--green) 26%, transparent); color: var(--fg); }
-      .hm-2 { background: color-mix(in srgb, var(--green) 50%, transparent); color: var(--fg); }
-      .hm-3 { background: color-mix(in srgb, var(--c2) 66%, transparent); color: #fff; }
-      .hm-4 { background: color-mix(in srgb, var(--c1) 82%, transparent); color: #fff; }
+      .u-clock-svg { width: 152px; height: 152px; display: block; overflow: visible; }
+      .u-clock-wedge { cursor: pointer; transition: opacity 0.14s ease, filter 0.14s ease; }
+      .u-clock-wedge:hover { filter: brightness(1.22); }
+      .u-rhythm-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+      }
+      .u-rhythm-card {
+        padding: 9px 10px;
+        border-radius: 10px;
+        background: var(--card-2);
+        border: 1px solid var(--line-2);
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .u-rhythm-top { display: flex; justify-content: space-between; align-items: center; font-size: 11px; gap: 6px; }
+      .u-rhythm-top b { color: var(--fg); font-weight: 600; }
+      .u-rhythm-top span { color: var(--muted); font-size: 10.5px; }
+      .u-rhythm-bar { height: 5px; border-radius: 3px; background: var(--k-free); overflow: hidden; }
+      .u-rhythm-bar > i { display: block; height: 100%; border-radius: 3px; }
+      .u-rhythm-sub { font-size: 10.5px; color: var(--muted); display: flex; justify-content: space-between; }
+
+      /* Bottom Split Grid (14-week GitHub Heatmap + Donut) */
+      .u-split-grid {
+        display: grid;
+        grid-template-columns: 1.32fr 1fr;
+        gap: 10px;
+      }
+      @media (max-width: 660px) { .u-split-grid { grid-template-columns: 1fr; } }
+
+      /* 5-Theme GitHub Contribution Heatmap (14 Weeks x 7 Days) */
+      .u-hm-card {
+        --hm-0: rgba(255, 255, 255, 0.055);
+        --hm-1: #14462a;
+        --hm-2: #1d6f42;
+        --hm-3: #2ea043;
+        --hm-4: #56d364;
+      }
+      .u-hm-card[data-hm-palette="violet"] { --hm-1: #2b2458; --hm-2: #4c3d99; --hm-3: #7c66dc; --hm-4: #b4a5ff; }
+      .u-hm-card[data-hm-palette="ocean"]  { --hm-1: #133c55; --hm-2: #1b6ca8; --hm-3: #22a6f2; --hm-4: #7ce0ff; }
+      .u-hm-card[data-hm-palette="amber"]  { --hm-1: #473014; --hm-2: #7c4f16; --hm-3: #c97d16; --hm-4: #fbbf24; }
+      .u-hm-card[data-hm-palette="rose"]   { --hm-1: #4a1c33; --hm-2: #832854; --hm-3: #c83e7c; --hm-4: #f48fb1; }
+      .light .u-hm-card {
+        --hm-0: rgba(28, 28, 33, 0.065);
+        --hm-1: #bbf7d0;
+        --hm-2: #4ade80;
+        --hm-3: #16a34a;
+        --hm-4: #15803d;
+      }
+      .light .u-hm-card[data-hm-palette="violet"] { --hm-1: #ddd6fe; --hm-2: #a78bfa; --hm-3: #7c3aed; --hm-4: #5b21b6; }
+      .light .u-hm-card[data-hm-palette="ocean"]  { --hm-1: #bae6fd; --hm-2: #38bdf8; --hm-3: #0284c7; --hm-4: #0369a1; }
+      .light .u-hm-card[data-hm-palette="amber"]  { --hm-1: #fde68a; --hm-2: #fbbf24; --hm-3: #d97706; --hm-4: #b45309; }
+      .light .u-hm-card[data-hm-palette="rose"]   { --hm-1: #fbcfe8; --hm-2: #f472b6; --hm-3: #db2777; --hm-4: #be185d; }
+
+      .hm-pal-bar { display: inline-flex; align-items: center; gap: 5px; }
+      .hm-pal-dot {
+        width: 13px;
+        height: 13px;
+        border-radius: 50%;
+        border: 1.5px solid transparent;
+        padding: 0;
+        cursor: pointer;
+        transition: transform 0.12s ease, box-shadow 0.12s ease;
+      }
+      .hm-pal-dot:hover { transform: scale(1.18); }
+      .hm-pal-dot.active {
+        border-color: var(--fg);
+        box-shadow: 0 0 0 2px color-mix(in srgb, var(--fg) 22%, transparent);
+      }
+      .u-hm-matrix-wrap {
+        overflow-x: auto;
+        padding-bottom: 2px;
+      }
+      .u-hm-months {
+        display: grid;
+        grid-template-columns: repeat(14, 1fr);
+        gap: 3px;
+        margin-left: 20px;
+        margin-bottom: 4px;
+        font-size: 9.5px;
+        color: var(--muted);
+        text-align: center;
+        line-height: 1;
+        min-width: 240px;
+      }
+      .u-hm-body {
+        display: flex;
+        align-items: stretch;
+        gap: 6px;
+        min-width: 260px;
+      }
+      .u-hm-dows {
+        display: grid;
+        grid-template-rows: repeat(7, 15px);
+        gap: 3px;
+        width: 14px;
+        font-size: 9.5px;
+        color: var(--muted);
+        text-align: right;
+        align-items: center;
+        flex: none;
+      }
+      .u-hm-grid {
+        flex: 1;
+        display: grid;
+        grid-template-rows: repeat(7, 15px);
+        grid-template-columns: repeat(14, 1fr);
+        grid-auto-flow: column;
+        gap: 3px;
+      }
+      .hm-cell {
+        width: 15px;
+        height: 15px;
+        justify-self: center;
+        align-self: center;
+        border-radius: 3.5px;
+        background: var(--hm-0);
+        cursor: pointer;
+        transition: transform 0.1s ease, box-shadow 0.1s ease;
+      }
+      .hm-cell.lv-1 { background: var(--hm-1); }
+      .hm-cell.lv-2 { background: var(--hm-2); }
+      .hm-cell.lv-3 { background: var(--hm-3); }
+      .hm-cell.lv-4 { background: var(--hm-4); }
+      .hm-cell:hover { transform: scale(1.24); box-shadow: 0 0 0 1.5px var(--fg); z-index: 2; position: relative; }
+      .hm-cell.hm-today { box-shadow: inset 0 0 0 1.5px var(--fg); }
+      .hm-cell.hm-selected { outline: 1.5px solid var(--fg); outline-offset: 1px; z-index: 2; position: relative; }
+      .hm-cell.hm-future { background: transparent; border: 1px dashed var(--line-2); opacity: 0.25; pointer-events: none; }
+
       .hm-detail-bar {
         margin-top: 9px;
         padding: 6px 9px;
@@ -2933,30 +3449,233 @@
         justify-content: space-between;
         align-items: center;
         gap: 8px;
+        flex-wrap: wrap;
         font-variant-numeric: tabular-nums;
       }
-
-      .model-list { display: flex; flex-direction: column; gap: 10px; }
-      .model-row-top {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        font-size: 11.5px;
-        margin-bottom: 4px;
-        gap: 6px;
+      .hm-src-tag {
+        font-size: 9.5px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        font-weight: 600;
       }
-      .model-name {
-        font-weight: 500;
+      .hm-src-tag.measured { background: var(--green-soft); color: var(--green); }
+      .hm-src-tag.history { background: var(--accent-soft); color: var(--accent); }
+      .hm-legend { display: inline-flex; align-items: center; gap: 3px; font-size: 10px; color: var(--muted); }
+      .hm-swatch { width: 9px; height: 9px; border-radius: 2.5px; display: inline-block; background: var(--hm-0); }
+      .hm-swatch.lv-1 { background: var(--hm-1); }
+      .hm-swatch.lv-2 { background: var(--hm-2); }
+      .hm-swatch.lv-3 { background: var(--hm-3); }
+      .hm-swatch.lv-4 { background: var(--hm-4); }
+
+      /* Interactive SVG Donut + Top Models Card */
+      .u-donut-box {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .u-donut-svg-wrap {
+        position: relative;
+        width: 104px;
+        height: 104px;
+        flex: none;
+      }
+      .u-donut-svg-wrap.lg { width: 142px; height: 142px; }
+      .u-donut-svg { width: 100%; height: 100%; display: block; }
+      .donut-seg { cursor: pointer; transition: opacity 0.15s ease, stroke-width 0.15s ease; }
+      .donut-seg.dim { opacity: 0.28; }
+      .u-donut-center {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        pointer-events: none;
+        padding: 14px;
+      }
+      .u-donut-center b { font-size: 15px; font-weight: 700; line-height: 1.1; color: var(--fg); }
+      .u-donut-svg-wrap.lg .u-donut-center b { font-size: 19px; }
+      .u-donut-center span { font-size: 9.5px; color: var(--muted); margin-top: 2px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+      .u-mini-models {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+      .u-mini-mrow {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        padding: 3px 5px;
+        margin: -3px -5px;
+        border-radius: 7px;
+        cursor: pointer;
+        transition: background 0.12s ease;
+      }
+      .u-mini-mrow:hover { background: var(--pill); }
+      .u-mini-mrow-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+      }
+      .u-mini-mname {
         display: inline-flex;
         align-items: center;
-        gap: 6px;
+        gap: 5px;
+        font-weight: 500;
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      .model-meta { color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
-      .model-track { height: 6px; border-radius: 3px; background: var(--k-free); overflow: hidden; }
-      .model-fill { height: 100%; border-radius: 3px; transition: width 0.25s ease; }
+      .u-mini-mpct { color: var(--fg-2); font-weight: 600; font-size: 10.5px; white-space: nowrap; }
+      .u-mini-mtrack { height: 4px; border-radius: 2px; background: var(--k-free); overflow: hidden; }
+      .u-mini-mtrack > i { display: block; height: 100%; border-radius: 2px; }
+      .u-link-btn {
+        border: none;
+        background: transparent;
+        color: var(--accent);
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+        padding: 0;
+        font-family: inherit;
+      }
+      .u-link-btn:hover { text-decoration: underline; }
+
+      /* Sub-View 2: Models & Value Leaderboard */
+      .u-models-split {
+        display: grid;
+        grid-template-columns: 230px minmax(0, 1fr);
+        gap: 10px;
+      }
+      @media (max-width: 640px) { .u-models-split { grid-template-columns: 1fr; } }
+      .u-value-summary {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 10px;
+        text-align: center;
+      }
+      .u-value-kv {
+        width: 100%;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 7px;
+        padding-top: 8px;
+        border-top: 1px solid var(--line-2);
+      }
+      .u-value-kv-item {
+        padding: 6px 8px;
+        border-radius: 8px;
+        background: var(--card-2);
+        border: 1px solid var(--line-2);
+        text-align: left;
+      }
+      .u-value-kv-item span { display: block; font-size: 10px; color: var(--muted); }
+      .u-value-kv-item b { display: block; font-size: 12.5px; color: var(--fg); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .u-lb-list { display: flex; flex-direction: column; gap: 8px; max-height: 330px; overflow-y: auto; padding-right: 2px; }
+      .u-lb-row {
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: var(--card-2);
+        border: 1px solid var(--line-2);
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .u-lb-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+      .u-lb-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+      .u-lb-rank {
+        font-family: var(--code);
+        font-size: 10px;
+        color: var(--muted);
+        background: var(--pill);
+        padding: 1px 5px;
+        border-radius: 4px;
+        flex: none;
+      }
+      .u-lb-name { font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .u-lb-cost {
+        font-family: var(--code);
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--amber);
+        background: var(--amber-soft);
+        padding: 1px 7px;
+        border-radius: 999px;
+        flex: none;
+      }
+      .u-lb-bar { height: 5px; border-radius: 3px; background: var(--k-free); overflow: hidden; }
+      .u-lb-bar > i { display: block; height: 100%; border-radius: 3px; }
+      .u-lb-meta {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        font-size: 10.5px;
+        color: var(--muted);
+        flex-wrap: wrap;
+      }
+
+      /* Sub-View 3: Live Recent Turns Feed Table */
+      .u-feed-filters { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 9px; }
+      .u-feed-pill {
+        border: 1px solid var(--line);
+        background: var(--card-2);
+        color: var(--fg-2);
+        border-radius: 999px;
+        padding: 3px 9px;
+        font-size: 11px;
+        cursor: pointer;
+        font-family: inherit;
+      }
+      .u-feed-pill:hover { border-color: var(--accent); color: var(--fg); }
+      .u-feed-pill.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+      .u-feed-wrap {
+        max-height: 300px;
+        overflow-y: auto;
+        border: 1px solid var(--line-2);
+        border-radius: 10px;
+        background: var(--card-2);
+      }
+      .u-feed-table { width: 100%; border-collapse: collapse; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+      .u-feed-table th {
+        position: sticky;
+        top: 0;
+        background: var(--card);
+        color: var(--muted);
+        font-weight: 600;
+        font-size: 10.5px;
+        text-align: left;
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--line);
+      }
+      .u-feed-table td {
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--line-2);
+        color: var(--fg-2);
+        vertical-align: middle;
+      }
+      .u-feed-table tr:last-child td { border-bottom: none; }
+      .u-feed-table tr:hover td { background: rgba(255, 255, 255, 0.025); }
+      .u-speed-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 7px;
+        border-radius: 999px;
+        font-family: var(--code);
+        font-size: 10.5px;
+        font-weight: 600;
+        background: var(--green-soft);
+        color: var(--green);
+      }
+      .u-speed-badge.muted { background: var(--pill); color: var(--muted); font-weight: 500; }
 
       .usage-footer {
         display: flex;
@@ -2965,7 +3684,7 @@
         flex-wrap: wrap;
         gap: 10px;
       }
-      .usage-actions { display: flex; align-items: center; gap: 8px; }
+      .usage-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 
       /* Magpie Settings & Export Lists (.prefs) */
       .prefs {
@@ -3091,7 +3810,7 @@
                 ${DOUBAO_COLOR_SVG}
                 <span>豆包额度与上下文看板</span>
                 <span class="brand-badge" id="brandBadge" title="查看 GitHub 仓库与版本更新">v${VERSION}</span>
-                <button class="head-update-pill" id="headUpdateBtn" hidden type="button">↑ 发现新版本</button>
+                <button class="head-update-pill" id="headUpdateBtn" type="button" title="从 GitHub 检查最新版本">检查更新</button>
               </div>
               <span class="grow"></span>
               <div class="segs" id="tabBar">
@@ -3328,8 +4047,16 @@
     });
 
     els.headUpdateBtn?.addEventListener('click', () => {
-      activeTab = 'settings';
-      renderDashboard();
+      if (updateState.hasUpdate) {
+        if (activeTab === 'settings') {
+          applyOneClickUpdate();
+        } else {
+          activeTab = 'settings';
+          renderDashboard();
+        }
+      } else {
+        checkUpdates({ silent: false });
+      }
     });
   }
 
@@ -3343,6 +4070,7 @@
     if (hostEl) hostEl.classList.add('modal-open');
     els.backdrop.hidden = false;
     renderDashboard();
+    syncDoubaoIndexedDbHistory();
     if (!runtimeState.quotaLastFetchedMs || Date.now() - runtimeState.quotaLastFetchedMs > 45000) {
       syncRuntimeMeta({ includeQuota: true });
     } else {
@@ -4410,18 +5138,316 @@
     bindSessionInteractiveHandlers();
   }
 
-  // --- Tab 2: Magpie Unified Usage Ledger ---
+  // --- Tab 2: v1.6.0 Aurora Bento Multi-View Usage Analytics + Read-Only IDB History Fusion ---
+  const MODEL_COLOR_PALETTE = [
+    '#818cf8',
+    '#38bdf8',
+    '#34d399',
+    '#fbbf24',
+    '#f472b6',
+    '#a78bfa',
+    '#2dd4bf',
+    '#fb923c',
+  ];
+
+  async function syncDoubaoIndexedDbHistory(force = false) {
+    if (tornDown || idbHistoryState.loading) return;
+    if (!force && idbHistoryState.loaded && Date.now() - idbHistoryState.lastSyncMs < 60000) return;
+    if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') {
+      idbHistoryState.loaded = true;
+      idbHistoryState.lastSyncMs = Date.now();
+      return;
+    }
+
+    idbHistoryState.loading = true;
+    let db = null;
+    try {
+      const dbs = await indexedDB.databases();
+      const pc = Array.isArray(dbs) ? dbs.find((d) => d && typeof d.name === 'string' && d.name.startsWith('DoubaoPC_')) : null;
+      if (!pc) {
+        idbHistoryState.loaded = true;
+        idbHistoryState.lastSyncMs = Date.now();
+        return;
+      }
+
+      // Open WITHOUT version number so onupgradeneeded can never trigger
+      db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open(pc.name);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('open failed'));
+      });
+
+      const stores = Array.from(db.objectStoreNames || []);
+      const targetStores = ['conversationListDataSnapshots', 'conversations'].filter((s) => stores.includes(s));
+      const allRows = [];
+
+      for (const storeName of targetStores) {
+        try {
+          const rows = await new Promise((resolve, reject) => {
+            const tx = db.transaction(storeName, 'readonly');
+            const req = tx.objectStore(storeName).getAll();
+            req.onsuccess = () => resolve(req.result || []);
+            req.onerror = () => reject(req.error);
+          });
+          if (Array.isArray(rows) && rows.length) allRows.push(...rows);
+        } catch {}
+      }
+
+      try {
+        db.close();
+      } catch {}
+      db = null;
+
+      // Recursively discover conversation metadata objects (sanitized — zero titles/IDs/text stored)
+      const convNodes = [];
+      const walk = (node, depth) => {
+        if (!node || depth > 6) return;
+        if (typeof node === 'string') {
+          if (node.length < 500000 && (node.startsWith('{') || node.startsWith('['))) {
+            try {
+              walk(JSON.parse(node), depth + 1);
+            } catch {}
+          }
+          return;
+        }
+        if (Array.isArray(node)) {
+          for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
+          return;
+        }
+        if (typeof node === 'object') {
+          if ('create_time' in node && ('update_time' in node || 'latest_index' in node)) {
+            convNodes.push(node);
+            return;
+          }
+          const vals = Object.values(node);
+          for (let i = 0; i < vals.length; i++) walk(vals[i], depth + 1);
+        }
+      };
+      walk(allRows, 0);
+
+      const seenLocal = new Set(); // strictly temporary deduplication set; discarded on return
+      const idbDaily = {};
+      const nowMaxMs = Date.now() + 86400000;
+      let uniqueCount = 0;
+
+      const addBucket = (dayKey, hourNum, turnsVal, modelName) => {
+        if (!dayKey || turnsVal <= 0) return;
+        const tokVal = turnsVal * 420;
+        const chVal = turnsVal * 740;
+        const st = idbDaily[dayKey] || {
+          turns: 0,
+          tokens: 0,
+          chars: 0,
+          hourly: {},
+          models: {},
+          isHistorical: true,
+        };
+        st.turns += turnsVal;
+        st.tokens += tokVal;
+        st.chars += chVal;
+        const hk = String(Math.max(0, Math.min(23, hourNum)));
+        st.hourly[hk] = (st.hourly[hk] || 0) + tokVal;
+        const mv = st.models[modelName] || {
+          turns: 0,
+          tokens: 0,
+          chars: 0,
+          tpsSum: 0,
+          tpsCount: 0,
+          ttftSum: 0,
+          ttftCount: 0,
+        };
+        mv.turns += turnsVal;
+        mv.tokens += tokVal;
+        mv.chars += chVal;
+        st.models[modelName] = mv;
+        idbDaily[dayKey] = st;
+      };
+
+      for (const node of convNodes) {
+        const dedupKey = String(node.conversation_id || node.local_conversation_id || '');
+        if (dedupKey) {
+          if (seenLocal.has(dedupKey)) continue;
+          seenLocal.add(dedupKey);
+        }
+        const rawUpd = Number(node.update_time || node.create_time || 0);
+        const rawCre = Number(node.create_time || node.update_time || 0);
+        const updMs = rawUpd > 1e12 ? rawUpd : rawUpd * 1000;
+        const creMs = rawCre > 1e12 ? rawCre : rawCre * 1000;
+        if (!Number.isFinite(updMs) || updMs < 1.6e12 || updMs > nowMaxMs) continue;
+
+        uniqueCount += 1;
+        const li = Number(node.latest_index || 2);
+        const ctype = Number(node.conversation_type || 0);
+        const estTurns = ctype === 1 && li > 100 ? 3 : Math.max(1, Math.min(60, Math.ceil(li / 2)));
+
+        let ex = node.extra;
+        if (typeof ex === 'string' && ex.startsWith('{')) {
+          try {
+            ex = JSON.parse(ex);
+          } catch {
+            ex = null;
+          }
+        }
+        const rawModelKey =
+          ex && typeof ex === 'object'
+            ? (ex.model_item_key ?? (ex.agent_mode_last_used ? '9' : null))
+            : null;
+        const modelName = resolveDoubaoModelName(rawModelKey, runtimeState.catalog);
+
+        const updDate = new Date(updMs);
+        const updKey = formatDateKey(updDate);
+        const updHour = updDate.getHours();
+
+        if (Number.isFinite(creMs) && creMs > 1.6e12 && creMs <= updMs) {
+          const creDate = new Date(creMs);
+          const creKey = formatDateKey(creDate);
+          if (creKey !== updKey && estTurns >= 4) {
+            const creTurns = Math.max(1, Math.round(estTurns * 0.35));
+            const updTurns = Math.max(1, estTurns - creTurns);
+            addBucket(creKey, creDate.getHours(), creTurns, modelName);
+            addBucket(updKey, updHour, updTurns, modelName);
+            continue;
+          }
+        }
+        addBucket(updKey, updHour, estTurns, modelName);
+      }
+
+      idbHistoryState = {
+        loaded: true,
+        loading: false,
+        lastSyncMs: Date.now(),
+        daily: idbDaily,
+        totalConvs: uniqueCount,
+        activeDays: Object.keys(idbDaily).length,
+      };
+
+      if (!tornDown && dashboardOpen && activeTab === 'usage') {
+        const prevScroll = els.modalBody ? els.modalBody.scrollTop : 0;
+        renderUsageView();
+        if (els.modalBody) els.modalBody.scrollTop = prevScroll;
+      }
+    } catch {
+      idbHistoryState.loaded = true;
+      idbHistoryState.lastSyncMs = Date.now();
+    } finally {
+      idbHistoryState.loading = false;
+      if (db) {
+        try {
+          db.close();
+        } catch {}
+      }
+    }
+  }
+
   function computeUsageAnalytics(rangeKey) {
     const now = new Date();
     const todayKey = formatDateKey(now);
-    const todayStat = ledger.daily?.[todayKey] || { turns: 0, tokens: 0, chars: 0 };
-    const dailyMap = ledger.daily || {};
+    const useMerged = settings.usageScope !== 'measured' && idbHistoryState.loaded && idbHistoryState.totalConvs > 0;
+    const rawLedgerDaily = ledger.daily || {};
 
-    let rangeDaysCount = 7;
+    // Build effective daily map without mutating ledger on disk
+    const effectiveDailyMap = {};
+    const allDateKeys = new Set(Object.keys(rawLedgerDaily));
+    if (useMerged) {
+      for (const k of Object.keys(idbHistoryState.daily || {})) allDateKeys.add(k);
+    }
+
+    for (const k of allDateKeys) {
+      const mStat = rawLedgerDaily[k];
+      const hStat = useMerged ? idbHistoryState.daily?.[k] : null;
+      const hasMeasured = Boolean(mStat && (Number(mStat.tokens || 0) > 0 || Number(mStat.turns || 0) > 0));
+
+      if (hasMeasured) {
+        // Normalize legacy unaccounted tokens on measured days so pseudo-models like "历史对话记录" never appear
+        const normModels = {};
+        let accountedTok = 0;
+        let accountedTurns = 0;
+        if (mStat.models && typeof mStat.models === 'object') {
+          for (const [mName, mv] of Object.entries(mStat.models)) {
+            const tk = Number(mv.tokens || 0);
+            const tr = Number(mv.turns || 0);
+            accountedTok += tk;
+            accountedTurns += tr;
+            normModels[mName] = {
+              turns: tr,
+              tokens: tk,
+              chars: Number(mv.chars || 0),
+              tpsSum: Number(mv.tpsSum || 0),
+              tpsCount: Number(mv.tpsCount || 0),
+              ttftSum: Number(mv.ttftSum || 0),
+              ttftCount: Number(mv.ttftCount || 0),
+            };
+          }
+        }
+        const remTok = Math.max(0, Number(mStat.tokens || 0) - accountedTok);
+        const remTurns = Math.max(0, Number(mStat.turns || 0) - accountedTurns);
+        if (remTok > 0) {
+          const existingKeys = Object.keys(normModels);
+          if (existingKeys.length > 0 && accountedTok > 0) {
+            // Proportionally attribute legacy pre-v1.4 turns on the same day across observed models
+            for (const mk of existingKeys) {
+              const ratio = normModels[mk].tokens / accountedTok;
+              normModels[mk].tokens += Math.round(remTok * ratio);
+              normModels[mk].turns += Math.round(remTurns * ratio);
+            }
+          } else {
+            const fallbackName = detectCurrentModelName() || '豆包默认模型';
+            normModels[fallbackName] = {
+              turns: remTurns || Number(mStat.turns || 0),
+              tokens: remTok,
+              chars: Number(mStat.chars || 0),
+              tpsSum: Number(mStat.tpsSum || 0),
+              tpsCount: Number(mStat.tpsCount || 0),
+              ttftSum: Number(mStat.ttftSum || 0),
+              ttftCount: Number(mStat.ttftCount || 0),
+            };
+          }
+        }
+
+        // Merge hourly from measured (and backfill from historical if measured day lacked hourly buckets)
+        const mergedHourly = { ...(mStat.hourly || {}) };
+        if (Object.keys(mergedHourly).length === 0 && hStat?.hourly) {
+          Object.assign(mergedHourly, hStat.hourly);
+        }
+
+        effectiveDailyMap[k] = {
+          turns: Number(mStat.turns || 0),
+          tokens: Number(mStat.tokens || 0),
+          chars: Number(mStat.chars || 0),
+          tpsSum: Number(mStat.tpsSum || 0),
+          tpsCount: Number(mStat.tpsCount || 0),
+          peakTps: Number(mStat.peakTps || 0),
+          ttftSum: Number(mStat.ttftSum || 0),
+          ttftCount: Number(mStat.ttftCount || 0),
+          hourly: mergedHourly,
+          models: normModels,
+          source: 'measured',
+        };
+      } else if (hStat && (hStat.tokens > 0 || hStat.turns > 0)) {
+        effectiveDailyMap[k] = {
+          turns: Number(hStat.turns || 0),
+          tokens: Number(hStat.tokens || 0),
+          chars: Number(hStat.chars || 0),
+          tpsSum: 0,
+          tpsCount: 0,
+          peakTps: 0,
+          ttftSum: 0,
+          ttftCount: 0,
+          hourly: { ...(hStat.hourly || {}) },
+          models: hStat.models || {},
+          source: 'history',
+        };
+      }
+    }
+
+    const todayStat = effectiveDailyMap[todayKey] || { turns: 0, tokens: 0, chars: 0, source: 'measured' };
+
+    let rangeDaysCount = 30;
     if (rangeKey === 'today') rangeDaysCount = 1;
+    else if (rangeKey === '7d') rangeDaysCount = 7;
     else if (rangeKey === '30d') rangeDaysCount = 30;
     else if (rangeKey === 'all') {
-      const keys = Object.keys(dailyMap).sort();
+      const keys = Object.keys(effectiveDailyMap).sort();
       if (keys.length > 0) {
         const firstDate = new Date(`${keys[0]}T00:00:00`);
         const span = Math.floor((now.getTime() - firstDate.getTime()) / 86400000) + 1;
@@ -4469,25 +5495,29 @@
       }
       if (st.models) {
         for (const [mName, mv] of Object.entries(st.models)) {
-          const acc = modelTotals[mName] || { turns: 0, tokens: 0, chars: 0, tpsSum: 0, tpsCount: 0 };
+          const acc = modelTotals[mName] || {
+            turns: 0,
+            tokens: 0,
+            chars: 0,
+            tpsSum: 0,
+            tpsCount: 0,
+            ttftSum: 0,
+            ttftCount: 0,
+          };
           acc.turns += Number(mv.turns || 0);
           acc.tokens += Number(mv.tokens || 0);
           acc.chars += Number(mv.chars || 0);
           acc.tpsSum += Number(mv.tpsSum || 0);
           acc.tpsCount += Number(mv.tpsCount || 0);
+          acc.ttftSum += Number(mv.ttftSum || 0);
+          acc.ttftCount += Number(mv.ttftCount || 0);
           modelTotals[mName] = acc;
         }
       }
     };
 
     if (rangeKey === 'all') {
-      const allKeys = Object.keys(dailyMap);
-      for (const k of allKeys) addDailyStat(k, dailyMap[k]);
-      if (allKeys.length === 0 && (ledger.totalTokens || ledger.totalTurns)) {
-        rangeTokens = ledger.totalTokens || 0;
-        rangeChars = ledger.totalChars || 0;
-        rangeTurns = ledger.totalTurns || 0;
-      }
+      for (const k of Object.keys(effectiveDailyMap)) addDailyStat(k, effectiveDailyMap[k]);
       if (!tpsCount && ledger.tpsCount) {
         tpsSum = ledger.tpsSum || 0;
         tpsCount = ledger.tpsCount || 0;
@@ -4501,62 +5531,159 @@
       for (let i = rangeDaysCount - 1; i >= 0; i--) {
         const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
         const k = formatDateKey(d);
-        if (dailyMap[k]) addDailyStat(k, dailyMap[k]);
+        if (effectiveDailyMap[k]) addDailyStat(k, effectiveDailyMap[k]);
       }
     }
 
+    // Fallback to global speed/TTFT stats if range had only historical dates
+    const effAvgTps =
+      tpsCount > 0
+        ? tpsSum / tpsCount
+        : ledger.tpsCount > 0
+          ? ledger.tpsSum / ledger.tpsCount
+          : speedState.settledTps;
+    const effPeakTps = peakTps || ledger.peakTps || speedState.settledTps || 0;
+    const effAvgTtft =
+      ttftCount > 0
+        ? ttftSum / ttftCount
+        : ledger.ttftCount > 0
+          ? ledger.ttftSum / ledger.ttftCount
+          : speedState.ttftSec;
+
+    // Build sorted model list + deterministic color map
+    const modelList = Object.entries(modelTotals)
+      .map(([name, m]) => {
+        const gModel = ledger.models?.[name];
+        const mTpsSum = m.tpsCount > 0 ? m.tpsSum : gModel?.tpsSum || 0;
+        const mTpsCnt = m.tpsCount > 0 ? m.tpsCount : gModel?.tpsCount || 0;
+        const mTtftSum = m.ttftCount > 0 ? m.ttftSum : gModel?.ttftSum || 0;
+        const mTtftCnt = m.ttftCount > 0 ? m.ttftCount : gModel?.ttftCount || 0;
+        const costObj = estimateApiReferenceCny(name, m.tokens);
+        return {
+          name,
+          turns: m.turns,
+          tokens: m.tokens,
+          chars: m.chars,
+          avgTps: mTpsCnt > 0 ? mTpsSum / mTpsCnt : null,
+          avgTtft: mTtftCnt > 0 ? mTtftSum / mTtftCnt : null,
+          cny: costObj.cny,
+          ratePer1M: costObj.ratePer1M,
+        };
+      })
+      .filter((m) => m.tokens > 0 || m.turns > 0)
+      .sort((a, b) => b.tokens - a.tokens);
+
+    const modelColorMap = new Map();
+    modelList.forEach((m, idx) => {
+      const col = MODEL_COLOR_PALETTE[idx % MODEL_COLOR_PALETTE.length];
+      m.color = col;
+      modelColorMap.set(m.name, col);
+    });
+
+    const totalApiCny = modelList.reduce((sum, m) => sum + m.cny, 0);
+
+    // Build daily series (7d -> 7 pts, 30d/all -> 30 pts, today -> 7 pts with today highlighted)
     const trendLen = rangeKey === '30d' || rangeKey === 'all' ? 30 : 7;
     const dailySeries = [];
     for (let i = trendLen - 1; i >= 0; i--) {
       const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
       const k = formatDateKey(d);
-      const st = dailyMap[k] || { turns: 0, tokens: 0, chars: 0 };
+      const st = effectiveDailyMap[k] || { turns: 0, tokens: 0, chars: 0, models: {}, source: 'measured' };
       const idxFromStart = trendLen - 1 - i;
       const showLabel =
         trendLen <= 10 || idxFromStart === trendLen - 1 || idxFromStart === 0 || idxFromStart % 5 === 0;
+      let dayCny = 0;
+      const daySegments = [];
+      if (st.models) {
+        const sortedMs = Object.entries(st.models)
+          .map(([mn, mv]) => ({ name: mn, tokens: Number(mv.tokens || 0), turns: Number(mv.turns || 0) }))
+          .filter((x) => x.tokens > 0 || x.turns > 0)
+          .sort((a, b) => b.tokens - a.tokens);
+        for (const item of sortedMs) {
+          dayCny += estimateApiReferenceCny(item.name, item.tokens).cny;
+          daySegments.push({
+            name: item.name,
+            tokens: item.tokens,
+            turns: item.turns,
+            color: modelColorMap.get(item.name) || MODEL_COLOR_PALETTE[0],
+          });
+        }
+      } else if (st.tokens > 0) {
+        dayCny = estimateApiReferenceCny('', st.tokens).cny;
+      }
+
+      const srcBadge = st.tokens > 0 ? (st.source === 'history' ? ' · 历史' : ' · 实测') : '';
       dailySeries.push({
         key: k,
         label: showLabel ? k.slice(5) : '',
         tokens: Number(st.tokens || 0),
         turns: Number(st.turns || 0),
         chars: Number(st.chars || 0),
-        detail: `${k} · ${st.turns || 0} 轮 · ${formatCompact(st.tokens || 0)} tok · ${formatCompact(st.chars || 0)} 字`,
+        cny: dayCny,
+        source: st.source || 'measured',
+        segments: daySegments,
+        detail: `${k}${srcBadge} · ${st.turns || 0} 轮 · ${formatCompact(st.tokens || 0)} tok${dayCny > 0 ? ` · ≈ ${formatCny(dayCny)}` : ''}`,
       });
     }
 
     const hourlySeries = hourlyTotals.map((tok, h) => {
       const hStr = String(h).padStart(2, '0');
       return {
+        hour: h,
         key: hStr,
-        label: h % 3 === 0 ? hStr : '',
+        label: `${hStr}:00`,
         tokens: tok,
-        turns: tok > 0 ? 1 : 0,
-        detail: `${hStr}:00-${hStr}:59 · ${formatCompact(tok)} tok`,
+        detail: `${hStr}:00–${hStr}:59 · ${formatCompact(tok)} tok`,
       };
     });
 
-    const todayDow = (now.getDay() + 6) % 7;
-    const startOffset = 28 + todayDow;
+    // 14-week (98-day) GitHub Contribution Heatmap (Monday..Sunday rows x 14 week columns)
+    const todayDow = (now.getDay() + 6) % 7; // Mon=0 .. Sun=6
+    const startOffset = 13 * 7 + todayDow;
     const heatmapDays = [];
-    for (let i = 0; i < 35; i++) {
+    const heatmapMonths = [];
+    const dowNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+    let lastMonthTag = -1;
+    for (let i = 0; i < 98; i++) {
       const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - startOffset + i);
       const k = formatDateKey(d);
-      const st = dailyMap[k] || { turns: 0, tokens: 0, chars: 0 };
+      const st = effectiveDailyMap[k] || { turns: 0, tokens: 0, chars: 0, models: {}, source: 'measured' };
+      const col = Math.floor(i / 7);
+      const dow = i % 7;
+      if (dow === 0) {
+        const mNum = d.getMonth() + 1;
+        if (mNum !== lastMonthTag) {
+          heatmapMonths.push({ col, label: `${mNum}月` });
+          lastMonthTag = mNum;
+        } else {
+          heatmapMonths.push({ col, label: '' });
+        }
+      }
+      let topModel = '';
+      let dayCny = 0;
+      if (st.models) {
+        const entries = Object.entries(st.models).sort((a, b) => (b[1]?.tokens || 0) - (a[1]?.tokens || 0));
+        if (entries.length) topModel = entries[0][0];
+        for (const [mn, mv] of entries) dayCny += estimateApiReferenceCny(mn, mv.tokens || 0).cny;
+      }
       heatmapDays.push({
         key: k,
-        dayNum: d.getDate(),
+        dowLabel: dowNames[dow],
         isToday: k === todayKey,
         isFuture: i > startOffset,
         tokens: Number(st.tokens || 0),
         turns: Number(st.turns || 0),
         chars: Number(st.chars || 0),
+        cny: dayCny,
+        source: st.source || 'measured',
+        topModel,
       });
     }
 
     let streak = 0;
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 90; i++) {
       const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
-      const st = dailyMap[formatDateKey(d)];
+      const st = effectiveDailyMap[formatDateKey(d)];
       if (st && (st.turns > 0 || st.tokens > 0)) {
         streak += 1;
       } else if (i === 0) {
@@ -4566,44 +5693,19 @@
       }
     }
 
-    const modelList = Object.entries(modelTotals)
-      .map(([name, m]) => {
-        const gModel = ledger.models?.[name];
-        const mTpsSum = m.tpsCount > 0 ? m.tpsSum : gModel?.tpsSum || 0;
-        const mTpsCnt = m.tpsCount > 0 ? m.tpsCount : gModel?.tpsCount || 0;
-        return {
-          name,
-          turns: m.turns,
-          tokens: m.tokens,
-          chars: m.chars,
-          avgTps: mTpsCnt > 0 ? mTpsSum / mTpsCnt : null,
-        };
-      })
-      .filter((m) => m.tokens > 0 || m.turns > 0)
-      .sort((a, b) => b.tokens - a.tokens);
-
-    const accountedTok = modelList.reduce((sum, m) => sum + m.tokens, 0);
-    const unaccountedTok = Math.max(0, rangeTokens - accountedTok);
-    if (unaccountedTok > 0) {
-      const accountedTurns = modelList.reduce((sum, m) => sum + m.turns, 0);
-      modelList.push({
-        name: modelList.length > 0 ? '历史对话记录' : detectCurrentModelName(),
-        tokens: unaccountedTok,
-        turns: Math.max(0, rangeTurns - accountedTurns),
-        avgTps: null,
-      });
-    }
-
     return {
       todayKey,
       todayStat,
+      useMerged,
+      effectiveDailyMap,
       rangeDaysCount,
       rangeTokens,
       rangeChars,
       rangeTurns,
-      avgTps: tpsCount > 0 ? tpsSum / tpsCount : speedState.settledTps,
-      peakTps: peakTps || speedState.settledTps || 0,
-      avgTtft: ttftCount > 0 ? ttftSum / ttftCount : speedState.ttftSec,
+      totalApiCny,
+      avgTps: effAvgTps,
+      peakTps: effPeakTps,
+      avgTtft: effAvgTtft,
       activeDays,
       streak,
       peakDayTokens,
@@ -4611,89 +5713,328 @@
       dailySeries,
       hourlySeries,
       heatmapDays,
-      modelList: modelList.slice(0, 6),
+      heatmapMonths,
+      modelList,
+      modelColorMap,
     };
   }
 
-  function buildUsageTrendSvg(series, mode, metric, selectedIdx) {
-    const W = 640;
-    const H = 124;
-    const padL = 36;
-    const padR = 12;
-    const padT = 13;
-    const padB = 18;
+  function buildHeroSparklineSvg(dailySeries) {
+    const tail = dailySeries.slice(-12).map((d) => d.tokens || 0);
+    const wave = buildSmoothWavePaths(tail, 56, 22, { l: 2, r: 2, t: 3, b: 2 });
+    return `
+      <svg class="u-hero-spark" viewBox="0 0 56 22" aria-hidden="true">
+        <defs>
+          <linearGradient id="dbcvHeroSpk" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#818cf8" stop-opacity="0.45"/>
+            <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
+          </linearGradient>
+        </defs>
+        <path d="${wave.areaPath}" fill="url(#dbcvHeroSpk)"/>
+        <path d="${wave.linePath}" fill="none" stroke="#818cf8" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+    `;
+  }
+
+  function buildPulseWaveSvg(series, metric, selectedIdx) {
+    const W = 680;
+    const H = 152;
+    const pad = { l: 40, r: 16, t: 18, b: 22 };
+    const getVal = (s) => (metric === 'turns' ? s.turns || 0 : s.tokens || 0);
+    const vals = series.map(getVal);
+    const wave = buildSmoothWavePaths(vals, W, H, pad);
+    const plotW = W - pad.l - pad.r;
+    const plotH = H - pad.t - pad.b;
+    const maxVal = wave.maxVal;
+    const baselineY = wave.baselineY;
+    const strokeMain = metric === 'turns' ? '#34d399' : '#818cf8';
+    const strokeAccent = metric === 'turns' ? '#38bdf8' : '#38bdf8';
+
+    const gridLines = [0, 0.5, 1]
+      .map((r) => {
+        const y = (pad.t + plotH * (1 - r)).toFixed(1);
+        const lbl = r === 0 ? '0' : formatCompact(Math.round(maxVal * r));
+        return `
+          <line x1="${pad.l}" y1="${y}" x2="${W - pad.r}" y2="${y}" stroke="var(--line-2)" stroke-dasharray="${r === 0 ? 'none' : '3 3'}" />
+          <text x="${pad.l - 7}" y="${Number(y) + 3}" text-anchor="end" font-size="9.5" fill="var(--muted)">${lbl}</text>
+        `;
+      })
+      .join('');
+
+    let peakIdx = -1;
+    let peakVal = 0;
+    vals.forEach((v, idx) => {
+      if (v > peakVal) {
+        peakVal = v;
+        peakIdx = idx;
+      }
+    });
+
+    const activePt = wave.points[selectedIdx] || wave.points[wave.points.length - 1];
+    const slotW = plotW / Math.max(1, series.length);
+
+    const dotsAndHits = series
+      .map((item, idx) => {
+        const pt = wave.points[idx];
+        const val = vals[idx];
+        const isPeak = idx === peakIdx && peakVal > 0;
+        const hitX = Math.max(pad.l, pt.x - slotW / 2);
+        const hitW = Math.min(W - pad.r - hitX, slotW);
+        const dotEl =
+          val > 0
+            ? `<circle cx="${pt.x}" cy="${pt.y}" r="${isPeak ? 3.8 : 2.8}" fill="${strokeMain}" stroke="var(--card)" stroke-width="1.4" pointer-events="none" />`
+            : `<circle cx="${pt.x}" cy="${baselineY}" r="1.4" fill="var(--faint)" opacity="0.45" pointer-events="none" />`;
+        const peakTag = isPeak
+          ? `<g pointer-events="none">
+               <rect x="${Math.min(W - 58, Math.max(pad.l, pt.x - 24)).toFixed(1)}" y="${Math.max(2, pt.y - 19).toFixed(1)}" width="48" height="14" rx="7" fill="var(--accent-soft)" />
+               <text x="${Math.min(W - 34, Math.max(pad.l + 24, pt.x)).toFixed(1)}" y="${Math.max(12, pt.y - 9).toFixed(1)}" text-anchor="middle" font-size="8.8" font-weight="700" fill="var(--accent)">${formatCompact(val)}</text>
+             </g>`
+          : '';
+        const xLabel = item.label
+          ? `<text x="${pt.x}" y="${H - 4}" text-anchor="middle" font-size="9" fill="${idx === selectedIdx ? 'var(--fg)' : 'var(--muted)'}" data-x-lbl-idx="${idx}">${escapeHtml(item.label)}</text>`
+          : '';
+        return `
+          <g>
+            ${dotEl}
+            ${peakTag}
+            ${xLabel}
+            <rect class="wave-hit" x="${hitX.toFixed(1)}" y="${pad.t}" width="${Math.max(8, hitW).toFixed(1)}" height="${plotH + 6}" fill="transparent" data-bar-idx="${idx}" data-pt-x="${pt.x}" data-pt-y="${pt.y}" />
+          </g>
+        `;
+      })
+      .join('');
+
+    return `
+      <svg class="trend-svg" viewBox="0 0 ${W} ${H}">
+        <defs>
+          <linearGradient id="dbcvWaveAreaGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${strokeMain}" stop-opacity="0.38" />
+            <stop offset="68%" stop-color="${strokeAccent}" stop-opacity="0.09" />
+            <stop offset="100%" stop-color="${strokeMain}" stop-opacity="0.0" />
+          </linearGradient>
+          <linearGradient id="dbcvWaveStrokeGrad" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stop-color="${strokeMain}" />
+            <stop offset="55%" stop-color="${strokeAccent}" />
+            <stop offset="100%" stop-color="#34d399" />
+          </linearGradient>
+        </defs>
+        ${gridLines}
+        <path d="${wave.areaPath}" fill="url(#dbcvWaveAreaGrad)" pointer-events="none" />
+        <path d="${wave.linePath}" fill="none" stroke="url(#dbcvWaveStrokeGrad)" stroke-width="5.5" stroke-opacity="0.14" stroke-linecap="round" pointer-events="none" />
+        <path d="${wave.linePath}" fill="none" stroke="url(#dbcvWaveStrokeGrad)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none" />
+        <line id="waveCrosshair" x1="${activePt.x}" y1="${pad.t}" x2="${activePt.x}" y2="${baselineY}" stroke="var(--accent)" stroke-opacity="0.55" stroke-dasharray="3 3" pointer-events="none" />
+        <circle id="waveActiveHalo" cx="${activePt.x}" cy="${activePt.y}" r="8" fill="${strokeMain}" fill-opacity="0.22" pointer-events="none" />
+        <circle id="waveActiveDot" cx="${activePt.x}" cy="${activePt.y}" r="4.2" fill="var(--fg)" stroke="${strokeMain}" stroke-width="2" pointer-events="none" />
+        ${dotsAndHits}
+      </svg>
+    `;
+  }
+
+  function buildStackedBarsSvg(series, metric, selectedIdx) {
+    const W = 680;
+    const H = 152;
+    const padL = 40;
+    const padR = 14;
+    const padT = 16;
+    const padB = 22;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
+    const getVal = (s) => (metric === 'turns' ? s.turns || 0 : s.tokens || 0);
+    const maxVal = Math.max(metric === 'turns' ? 5 : 100, ...series.map(getVal));
 
-    const getVal = (s) => (metric === 'turns' && mode === 'daily' ? s.turns || 0 : s.tokens || 0);
-    const maxVal = Math.max(metric === 'turns' && mode === 'daily' ? 5 : 100, ...series.map(getVal));
-    const gridLevels = [0, 0.5, 1]
+    const gridLines = [0, 0.5, 1]
       .map((r) => {
         const y = (padT + plotH * (1 - r)).toFixed(1);
         const lbl = r === 0 ? '0' : formatCompact(Math.round(maxVal * r));
         return `
-          <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--line-2)" stroke-dasharray="3 3" />
-          <text x="${padL - 6}" y="${Number(y) + 3}" text-anchor="end" font-size="9.5" fill="var(--muted)">${lbl}</text>
+          <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--line-2)" stroke-dasharray="${r === 0 ? 'none' : '3 3'}" />
+          <text x="${padL - 7}" y="${Number(y) + 3}" text-anchor="end" font-size="9.5" fill="var(--muted)">${lbl}</text>
         `;
       })
       .join('');
 
     const count = Math.max(1, series.length);
     const slotW = plotW / count;
-    const barW =
-      mode === 'hourly'
-        ? Math.max(8, Math.min(16, slotW - 5))
-        : Math.max(7, Math.min(32, slotW * 0.56));
+    const barW = Math.max(8, Math.min(28, slotW * 0.62));
 
-    const sortedPos = series
-      .map((s, idx) => ({ idx, val: getVal(s) }))
-      .filter((x) => x.val > 0)
-      .sort((a, b) => b.val - a.val)
-      .map((x) => x.idx);
-    const labeledSet = new Set(count <= 8 ? sortedPos : sortedPos.slice(0, 3));
-
-    const pts = [];
     const barsHtml = series
       .map((item, idx) => {
         const val = getVal(item);
         const cx = padL + slotW * (idx + 0.5);
-        const h = val > 0 ? Math.max(5, (val / maxVal) * plotH) : 2;
         const x = (cx - barW / 2).toFixed(1);
-        const y = (padT + plotH - h).toFixed(1);
-        pts.push([cx.toFixed(1), Number(y).toFixed(1)]);
-        const isActive = selectedIdx === idx;
-        const activeClass = isActive ? (val > 0 ? ' bar-active' : ' bar-active-zero') : '';
-        const fill = val > 0 ? (metric === 'turns' && mode === 'daily' ? 'var(--c3)' : 'var(--c1)') : 'var(--k-free)';
-        const valText =
-          val > 0 && labeledSet.has(idx)
-            ? `<text x="${cx.toFixed(1)}" y="${Math.max(10, Number(y) - 4).toFixed(1)}" text-anchor="middle" font-size="9" font-weight="600" fill="var(--muted)" pointer-events="none">${formatCompact(val)}</text>`
-            : '';
+        const isActive = idx === selectedIdx;
+
+        let visualHtml = '';
+        if (val <= 0) {
+          visualHtml = `<rect x="${x}" y="${(padT + plotH - 2.5).toFixed(1)}" width="${barW.toFixed(1)}" height="2.5" rx="1.2" fill="var(--k-free)" class="trend-bar-visual" data-bar-visual-idx="${idx}" pointer-events="none" />`;
+        } else {
+          // Perceptual power scaling keeps smaller active days clearly visible alongside spikes
+          const scaledRatio = Math.pow(Math.min(1, val / maxVal), 0.62);
+          const totalH = Math.max(8, scaledRatio * plotH);
+          const segs = Array.isArray(item.segments) && item.segments.length ? item.segments : [{ tokens: val, turns: val, color: MODEL_COLOR_PALETTE[0] }];
+          const segTotal = Math.max(1, segs.reduce((s, x) => s + (metric === 'turns' ? x.turns : x.tokens), 0));
+          let curY = padT + plotH;
+          const pieces = segs.map((seg, sIdx) => {
+            const sv = metric === 'turns' ? seg.turns : seg.tokens;
+            const sh = Math.max(2.5, (sv / segTotal) * totalH);
+            curY -= sh;
+            const isTop = sIdx === segs.length - 1;
+            return `<rect x="${x}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2, sh - (segs.length > 1 ? 0.8 : 0)).toFixed(1)}" rx="${isTop ? 3.5 : 1.5}" fill="${seg.color}" fill-opacity="0.92" pointer-events="none" />`;
+          });
+          visualHtml = `<g class="trend-bar-visual ${isActive ? 'bar-active' : ''}" data-bar-visual-idx="${idx}">${pieces.join('')}</g>`;
+        }
+
         const labelHtml = item.label
-          ? `<text x="${cx.toFixed(1)}" y="${H - 3}" text-anchor="middle" font-size="9" fill="${isActive ? 'var(--fg)' : 'var(--muted)'}">${escapeHtml(item.label)}</text>`
+          ? `<text x="${cx.toFixed(1)}" y="${H - 4}" text-anchor="middle" font-size="9" fill="${isActive ? 'var(--fg)' : 'var(--muted)'}">${escapeHtml(item.label)}</text>`
           : '';
 
         return `
           <g>
-            <rect x="${(padL + slotW * idx).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH + 4}" fill="transparent" class="trend-bar" data-bar-idx="${idx}" />
-            <rect x="${x}" y="${y}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="${count > 20 ? 3 : 4}" fill="${fill}" fill-opacity="${val > 0 ? '0.86' : '1'}" class="trend-bar-visual${activeClass}" data-bar-visual-idx="${idx}" data-bar-pos="${val > 0 ? '1' : '0'}" pointer-events="none" />
-            ${valText}
+            <rect x="${(padL + slotW * idx).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH + 6}" fill="transparent" class="trend-bar" data-bar-idx="${idx}" />
+            ${visualHtml}
             ${labelHtml}
           </g>
         `;
       })
       .join('');
 
-    let lineHtml = '';
-    if (mode === 'daily' && pts.length > 1) {
-      const polyPts = pts.map(([px, py]) => `${px},${py}`).join(' ');
-      lineHtml = `<polyline points="${polyPts}" fill="none" stroke="var(--c2)" stroke-opacity="0.52" stroke-width="1.4" stroke-linejoin="round" pointer-events="none" />`;
-    }
+    return `<svg class="trend-svg" viewBox="0 0 ${W} ${H}">${gridLines}${barsHtml}</svg>`;
+  }
 
-    return `<svg class="trend-svg" viewBox="0 0 ${W} ${H}">${gridLevels}${lineHtml}${barsHtml}</svg>`;
+  function buildPolarClockHtml(hourlySeries) {
+    const cx = 92;
+    const cy = 92;
+    const rInner = 30;
+    const rMax = 74;
+    const maxTok = Math.max(1, ...hourlySeries.map((s) => s.tokens || 0));
+    const totalTok = hourlySeries.reduce((s, x) => s + (x.tokens || 0), 0);
+
+    let peakH = 14;
+    let peakVal = 0;
+    hourlySeries.forEach((s) => {
+      if ((s.tokens || 0) > peakVal) {
+        peakVal = s.tokens;
+        peakH = s.hour;
+      }
+    });
+
+    const polarPt = (r, deg) => {
+      const rad = ((deg - 90) * Math.PI) / 180;
+      return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
+    };
+
+    const wedges = hourlySeries
+      .map((s, h) => {
+        const startDeg = h * 15 + 1.2;
+        const endDeg = (h + 1) * 15 - 1.2;
+        const val = s.tokens || 0;
+        const rOut = val > 0 ? rInner + 6 + Math.pow(val / maxTok, 0.65) * (rMax - rInner - 6) : rInner + 3;
+        const [x1, y1] = polarPt(rInner, startDeg);
+        const [x2, y2] = polarPt(rOut, startDeg);
+        const [x3, y3] = polarPt(rOut, endDeg);
+        const [x4, y4] = polarPt(rInner, endDeg);
+        const d = `M${x1.toFixed(1)},${y1.toFixed(1)} L${x2.toFixed(1)},${y2.toFixed(1)} A${rOut.toFixed(1)},${rOut.toFixed(1)} 0 0,1 ${x3.toFixed(1)},${y3.toFixed(1)} L${x4.toFixed(1)},${y4.toFixed(1)} A${rInner},${rInner} 0 0,0 ${x1.toFixed(1)},${y1.toFixed(1)} Z`;
+        const col =
+          val <= 0
+            ? 'var(--k-free)'
+            : h < 6
+              ? '#818cf8'
+              : h < 12
+                ? '#34d399'
+                : h < 18
+                  ? '#38bdf8'
+                  : '#c084fc';
+        const op = val <= 0 ? '0.9' : (0.45 + 0.55 * (val / maxTok)).toFixed(2);
+        return `<path class="u-clock-wedge" d="${d}" fill="${col}" fill-opacity="${op}" data-bar-idx="${h}"><title>${s.detail}</title></path>`;
+      })
+      .join('');
+
+    const periods = [
+      { label: '上午', span: '06–12', hours: [6, 7, 8, 9, 10, 11], col: '#34d399' },
+      { label: '下午', span: '12–18', hours: [12, 13, 14, 15, 16, 17], col: '#38bdf8' },
+      { label: '夜晚', span: '18–24', hours: [18, 19, 20, 21, 22, 23], col: '#c084fc' },
+      { label: '深夜', span: '00–06', hours: [0, 1, 2, 3, 4, 5], col: '#818cf8' },
+    ];
+    const rhythmHtml = periods
+      .map((p) => {
+        const sum = p.hours.reduce((acc, h) => acc + (hourlySeries[h]?.tokens || 0), 0);
+        const pct = totalTok > 0 ? Math.round((sum / totalTok) * 100) : 0;
+        return `
+          <div class="u-rhythm-card">
+            <div class="u-rhythm-top">
+              <b>${p.label} <span style="font-weight:400">${p.span}</span></b>
+              <span style="color:${p.col};font-weight:600">${pct}%</span>
+            </div>
+            <div class="u-rhythm-bar"><i style="width:${Math.max(sum > 0 ? 6 : 0, pct)}%;background:${p.col}"></i></div>
+            <div class="u-rhythm-sub"><span>估算消耗</span><span>${formatCompact(sum)} tok</span></div>
+          </div>
+        `;
+      })
+      .join('');
+
+    const centerMain = peakVal > 0 ? `${String(peakH).padStart(2, '0')}:00` : '--:--';
+    const centerSub = peakVal > 0 ? '峰值时段' : '暂无时段数据';
+
+    return `
+      <div class="u-clock-wrap">
+        <div class="u-clock-svg-box">
+          <svg class="u-clock-svg" viewBox="0 0 184 184">
+            <circle cx="${cx}" cy="${cy}" r="74" fill="none" stroke="var(--line-2)" stroke-dasharray="2 3" />
+            <circle cx="${cx}" cy="${cy}" r="52" fill="none" stroke="var(--line-2)" stroke-dasharray="2 3" />
+            <circle cx="${cx}" cy="${cy}" r="30" fill="var(--card-2)" stroke="var(--line)" />
+            ${wedges}
+            <text x="${cx}" y="11" text-anchor="middle" font-size="9" fill="var(--muted)">00</text>
+            <text x="175" y="${cy + 3}" text-anchor="middle" font-size="9" fill="var(--muted)">06</text>
+            <text x="${cx}" y="180" text-anchor="middle" font-size="9" fill="var(--muted)">12</text>
+            <text x="9" y="${cy + 3}" text-anchor="middle" font-size="9" fill="var(--muted)">18</text>
+            <text x="${cx}" y="${cy - 2}" text-anchor="middle" font-size="13" font-weight="700" fill="var(--fg)">${centerMain}</text>
+            <text x="${cx}" y="${cy + 12}" text-anchor="middle" font-size="8.8" fill="var(--muted)">${centerSub}</text>
+          </svg>
+        </div>
+        <div class="u-rhythm-grid">${rhythmHtml}</div>
+      </div>
+    `;
+  }
+
+  function buildDonutSvg(modelList, totalTokens, size = 104, strokeW = 12) {
+    const cx = size / 2;
+    const cy = size / 2;
+    const radius = size / 2 - strokeW / 2 - 2;
+    const donut = computeDonutSegments(
+      modelList.slice(0, 8).map((m) => ({ name: m.name, value: m.tokens, color: m.color })),
+      radius
+    );
+    const arcs = donut.segments
+      .map(
+        (seg, idx) => `
+          <circle class="donut-seg" data-donut-idx="${idx}" data-donut-name="${escapeHtml(seg.name)}" data-donut-pct="${seg.pct}%"
+            cx="${cx}" cy="${cy}" r="${radius}" fill="none" stroke="${seg.color}" stroke-width="${strokeW}"
+            stroke-dasharray="${seg.dashArray}" stroke-dashoffset="${seg.dashOffset}"
+            transform="rotate(-90 ${cx} ${cy})" />
+        `
+      )
+      .join('');
+
+    return `
+      <div class="u-donut-svg-wrap ${size > 120 ? 'lg' : ''}" id="uDonutWrap">
+        <svg class="u-donut-svg" viewBox="0 0 ${size} ${size}">
+          <circle cx="${cx}" cy="${cy}" r="${radius}" fill="none" stroke="var(--k-free)" stroke-width="${strokeW}" />
+          ${arcs}
+        </svg>
+        <div class="u-donut-center">
+          <b id="donutCenterVal">${formatCompact(totalTokens)}</b>
+          <span id="donutCenterSub">${modelList.length > 0 ? `${modelList.length} 款模型` : 'TOKENS'}</span>
+        </div>
+      </div>
+    `;
   }
 
   function renderUsageView() {
-    lastModalUsageSig = `${ledger.totalTurns}:${ledger.totalTokens}:${ledger.totalChars}`;
+    if (!idbHistoryState.loaded && !idbHistoryState.loading) {
+      syncDoubaoIndexedDbHistory();
+    }
+
+    lastModalUsageSig = `${ledger.totalTurns}:${ledger.totalTokens}:${ledger.totalChars}:${idbHistoryState.totalConvs}:${settings.usageScope}:${settings.heatmapPalette}:${usageSubView}:${usageVisualType}:${usageRange}:${usageMetric}`;
     const a = computeUsageAnalytics(usageRange);
     const rangeLabels = { today: '今日', '7d': '近 7 天', '30d': '近 30 天', all: '全部' };
 
@@ -4705,193 +6046,491 @@
     const peakTpsStr = a.peakTps > 0 ? `${a.peakTps.toFixed(1)} t/s` : '--';
     const avgTtftStr = a.avgTtft != null && Number.isFinite(a.avgTtft) ? `${a.avgTtft.toFixed(2)}s` : '--';
 
-    const series = usageChartMode === 'hourly' ? a.hourlySeries : a.dailySeries;
-    let defaultBarIdx = series.length - 1;
-    if (usageChartMode === 'hourly') {
-      const curH = new Date().getHours();
-      let maxHIdx = curH;
-      let maxHTok = -1;
-      series.forEach((s, idx) => {
-        if (s.tokens > maxHTok) {
-          maxHTok = s.tokens;
-          maxHIdx = idx;
+    const speedLevel =
+      a.avgTps && Number.isFinite(a.avgTps) ? Math.min(6, Math.max(1, Math.round((a.avgTps / 90) * 6))) : 0;
+    const speedBarsHtml = [1, 2, 3, 4, 5, 6]
+      .map((i) => `<i class="${i <= speedLevel ? 'on' : ''}" style="height:${4 + i * 2}px"></i>`)
+      .join('');
+
+    const scopeBtnLabel = a.useMerged
+      ? `✦ 融合豆包历史 (${idbHistoryState.totalConvs} 会话)`
+      : idbHistoryState.totalConvs > 0
+        ? '● 仅实测账本'
+        : '● 本机实测账本';
+
+    // Top 4 Glowing Bento Hero Cards
+    const heroHtml = `
+      <div class="u-hero-grid">
+        <div class="u-hero" style="--hero-c:#818cf8">
+          <div class="u-hero-head">
+            <span class="u-hero-label">累计估算 Token</span>
+            <span class="u-hero-ico">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 11.5 6 7.5 9.2 10 14 4.5"/><path d="M10.5 4.5H14V8"/></svg>
+            </span>
+          </div>
+          <div class="u-hero-mid">
+            <span class="u-hero-val">${formatCompact(a.rangeTokens)}</span>
+            ${buildHeroSparklineSvg(a.dailySeries)}
+          </div>
+          <div class="u-hero-sub">${formatCompact(a.rangeChars)} 字 · 均 ${avgTokPerTurn} tok/轮</div>
+        </div>
+
+        <div class="u-hero" style="--hero-c:#34d399">
+          <div class="u-hero-head">
+            <span class="u-hero-label">互动轮次与活跃</span>
+            <span class="u-hero-ico">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="12" height="11" rx="2"/><path d="M5 1.8v2.4M11 1.8v2.4M2 6.8h12"/></svg>
+            </span>
+          </div>
+          <div class="u-hero-mid">
+            <span class="u-hero-val">${a.rangeTurns} <small style="font-size:12px;font-weight:500;color:var(--muted)">轮</small></span>
+            <span class="u-hero-chip">活跃 ${a.activeDays} 天</span>
+          </div>
+          <div class="u-hero-sub">连续 ${a.streak} 天 · 活跃均 ${avgTurnsPerActiveDay} 轮/天</div>
+        </div>
+
+        <div class="u-hero" style="--hero-c:#38bdf8">
+          <div class="u-hero-head">
+            <span class="u-hero-label">生成速率与首字</span>
+            <span class="u-hero-ico">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5 3.5 9h4.5L7 14.5 12.5 7H8z"/></svg>
+            </span>
+          </div>
+          <div class="u-hero-mid">
+            <span class="u-hero-val">${speedValStr}</span>
+            <span class="u-speed-meter" title="实测平均输出速率档位">${speedBarsHtml}</span>
+          </div>
+          <div class="u-hero-sub">峰值 ${peakTpsStr} · 首字延迟 ${avgTtftStr}</div>
+        </div>
+
+        <div class="u-hero" style="--hero-c:#fbbf24">
+          <div class="u-hero-head">
+            <span class="u-hero-label">API 等价参考价值</span>
+            <span class="u-hero-ico">
+              <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M5.7 5.2 8 8l2.3-2.8M5.5 8.8h5M5.5 10.8h5M8 8v3.8"/></svg>
+            </span>
+          </div>
+          <div class="u-hero-mid">
+            <span class="u-hero-val">${formatCny(a.totalApiCny)}</span>
+            <span class="u-hero-chip">省流对照</span>
+          </div>
+          <div class="u-hero-sub">峰值日 ${a.peakDayLabel} (${formatCompact(a.peakDayTokens)} tok)</div>
+        </div>
+      </div>
+    `;
+
+    // Build active Sub-View body
+    let bodyContentHtml = '';
+    const activeSeries = usageVisualType === 'clock' ? a.hourlySeries : a.dailySeries;
+    let defaultBarIdx = activeSeries.length - 1;
+    if (usageVisualType === 'clock') {
+      let maxH = 0;
+      activeSeries.forEach((s, i) => {
+        if ((s.tokens || 0) > maxH) {
+          maxH = s.tokens;
+          defaultBarIdx = i;
         }
       });
-      defaultBarIdx = maxHTok > 0 ? maxHIdx : curH;
     } else {
-      for (let i = series.length - 1; i >= 0; i--) {
-        if ((series[i].tokens || 0) > 0 || (series[i].turns || 0) > 0) {
+      for (let i = activeSeries.length - 1; i >= 0; i--) {
+        if ((activeSeries[i].tokens || 0) > 0 || (activeSeries[i].turns || 0) > 0) {
           defaultBarIdx = i;
           break;
         }
       }
     }
     const activeBarIdx =
-      hoveredBarIdx != null && hoveredBarIdx >= 0 && hoveredBarIdx < series.length ? hoveredBarIdx : defaultBarIdx;
-    const activeDetail = series[activeBarIdx]?.detail || '';
-    const hasHourlyData = a.hourlySeries.some((s) => s.tokens > 0);
-    const hourlyHint =
-      usageChartMode === 'hourly' && !hasHourlyData && a.rangeTokens > 0 ? '时段分布自下次回复起记录 · ' : '';
+      hoveredBarIdx != null && hoveredBarIdx >= 0 && hoveredBarIdx < activeSeries.length ? hoveredBarIdx : defaultBarIdx;
+    const activeDetail = activeSeries[activeBarIdx]?.detail || '';
 
-    if (!selectedHeatmapDay || !a.heatmapDays.some((d) => d.key === selectedHeatmapDay && !d.isFuture)) {
-      selectedHeatmapDay = a.todayKey;
-    }
-    const maxHmTok = Math.max(1000, ...a.heatmapDays.map((d) => d.tokens || 0));
-    const hmHtml = a.heatmapDays
-      .map((d) => {
-        if (d.isFuture) return `<div class="hm-sq hm-future"></div>`;
-        const ratio = (d.tokens || 0) / maxHmTok;
-        const level = d.tokens <= 0 ? 0 : ratio > 0.75 ? 4 : ratio > 0.5 ? 3 : ratio > 0.25 ? 2 : 1;
-        const cls = ['hm-sq', `hm-${level}`, d.isToday ? 'hm-today' : '', d.key === selectedHeatmapDay ? 'hm-selected' : '']
-          .filter(Boolean)
-          .join(' ');
-        return `<div class="${cls}" data-hm-key="${d.key}" title="${d.key}: ${d.turns} 轮 · ${formatCompact(d.tokens)} tok">${d.dayNum}</div>`;
-      })
-      .join('');
-    const selHmObj =
-      a.heatmapDays.find((d) => d.key === selectedHeatmapDay) ||
-      a.heatmapDays.find((d) => d.isToday) || { key: a.todayKey, turns: 0, tokens: 0, chars: 0, isToday: true };
+    if (usageSubView === 'overview') {
+      const chartTitle =
+        usageVisualType === 'wave'
+          ? `近 ${a.dailySeries.length} 天用量脉搏`
+          : usageVisualType === 'bars'
+            ? `近 ${a.dailySeries.length} 天模型堆叠分布`
+            : `${rangeLabels[usageRange]} 24H 极坐标时段刻盘`;
 
-    const modelPalette = ['var(--c1)', 'var(--c2)', 'var(--c3)', 'var(--c4)', 'var(--c5)', 'var(--c6)'];
-    const totalModelTok = Math.max(1, a.modelList.reduce((s, m) => s + m.tokens, 0));
-    const modelsHtml =
-      a.modelList.length > 0
-        ? a.modelList
-            .map((m, idx) => {
-              const sharePct = Math.max(2, Math.round((m.tokens / totalModelTok) * 100));
-              const col = modelPalette[idx % modelPalette.length];
-              const tpsNote = m.avgTps ? ` · ${m.avgTps.toFixed(1)} t/s` : '';
-              return `
-                <div class="model-item">
-                  <div class="model-row-top">
-                    <span class="model-name" title="${escapeHtml(m.name)}">
-                      <i class="pdot" style="background:${col}"></i>
-                      <span>${escapeHtml(m.name)}</span>
-                    </span>
-                    <span class="model-meta">${formatCompact(m.tokens)} (${Math.round((m.tokens / totalModelTok) * 100)}%)${m.turns ? ` · ${m.turns}轮` : ''}${tpsNote}</span>
+      const chartVisualHtml =
+        usageVisualType === 'wave'
+          ? buildPulseWaveSvg(a.dailySeries, usageMetric, activeBarIdx)
+          : usageVisualType === 'bars'
+            ? buildStackedBarsSvg(a.dailySeries, usageMetric, activeBarIdx)
+            : buildPolarClockHtml(a.hourlySeries);
+
+      if (!selectedHeatmapDay || !a.heatmapDays.some((d) => d.key === selectedHeatmapDay && !d.isFuture)) {
+        selectedHeatmapDay = a.todayKey;
+      }
+      const posHmVals = a.heatmapDays.filter((d) => !d.isFuture && d.tokens > 0).map((d) => d.tokens).sort((x, y) => x - y);
+      const q25 = posHmVals[Math.floor(posHmVals.length * 0.25)] || 800;
+      const q55 = posHmVals[Math.floor(posHmVals.length * 0.55)] || 2500;
+      const q82 = posHmVals[Math.floor(posHmVals.length * 0.82)] || 8000;
+
+      const hmCellsHtml = a.heatmapDays
+        .map((d) => {
+          if (d.isFuture) return `<div class="hm-cell hm-future"></div>`;
+          const lv = d.tokens <= 0 ? 0 : d.tokens >= q82 ? 4 : d.tokens >= q55 ? 3 : d.tokens >= q25 ? 2 : 1;
+          const cls = ['hm-cell', lv > 0 ? `lv-${lv}` : '', d.isToday ? 'hm-today' : '', d.key === selectedHeatmapDay ? 'hm-selected' : '']
+            .filter(Boolean)
+            .join(' ');
+          return `<div class="${cls}" data-hm-key="${d.key}" title="${d.key} (${d.dowLabel}): ${d.turns} 轮 · ${formatCompact(d.tokens)} tok"></div>`;
+        })
+        .join('');
+
+      const hmMonthsHtml = a.heatmapMonths
+        .map((m) => `<span>${escapeHtml(m.label)}</span>`)
+        .join('');
+
+      const selHmObj =
+        a.heatmapDays.find((d) => d.key === selectedHeatmapDay) ||
+        a.heatmapDays.find((d) => d.isToday) || {
+          key: a.todayKey,
+          dowLabel: '',
+          turns: 0,
+          tokens: 0,
+          cny: 0,
+          source: 'measured',
+          isToday: true,
+        };
+
+      const palettes = [
+        ['emerald', '#2ea043', '翠绿'],
+        ['violet', '#8b5cf6', '极光紫'],
+        ['ocean', '#0ea5e9', '深海青'],
+        ['amber', '#f59e0b', '琥珀金'],
+        ['rose', '#ec4899', '霓虹粉'],
+      ];
+      const palDotsHtml = palettes
+        .map(
+          ([key, hex, title]) =>
+            `<button class="hm-pal-dot ${settings.heatmapPalette === key ? 'active' : ''}" data-palette="${key}" style="background:${hex}" title="热力图配色：${title}" type="button"></button>`
+        )
+        .join('');
+
+      const totalModelTok = Math.max(1, a.modelList.reduce((s, m) => s + m.tokens, 0));
+      const miniModelsHtml =
+        a.modelList.length > 0
+          ? a.modelList
+              .slice(0, 4)
+              .map((m, idx) => {
+                const pct = Math.max(1, Math.round((m.tokens / totalModelTok) * 100));
+                const subRight = m.avgTps ? `${pct}% · ${m.avgTps.toFixed(0)}t/s` : `${pct}%`;
+                return `
+                  <div class="u-mini-mrow" data-donut-hover="${idx}" data-donut-name="${escapeHtml(m.name)}" data-donut-pct="${pct}%">
+                    <div class="u-mini-mrow-top">
+                      <span class="u-mini-mname" title="${escapeHtml(m.name)}">
+                        <i class="pdot" style="background:${m.color}"></i>
+                        <span>${escapeHtml(m.name)}</span>
+                      </span>
+                      <span class="u-mini-mpct">${subRight}</span>
+                    </div>
+                    <div class="u-mini-mtrack"><i style="width:${pct}%;background:${m.color}"></i></div>
                   </div>
-                  <div class="model-track"><div class="model-fill" style="width:${sharePct}%;background:${col}"></div></div>
-                </div>
-              `;
-            })
-            .join('')
-        : '<div style="text-align:center;padding:24px 8px;color:var(--muted);font-size:11.5px">完成回复后，这里将按模型汇总 Token 占比与平均速度</div>';
+                `;
+              })
+              .join('')
+          : '<div style="font-size:11px;color:var(--muted);padding:14px 4px">发送一条对话后自动统计各模型占比与速率</div>';
 
-    els.modalBody.innerHTML = `
-      <div class="usage-toolbar">
-        <div class="segs" id="usageRangeBar">
-          ${Object.entries(rangeLabels)
-            .map(([k, lbl]) => `<button class="opt ${usageRange === k ? 'active' : ''}" data-range="${k}" type="button">${lbl}</button>`)
-            .join('')}
-        </div>
-        <span class="range-badge">本机账本 · ${rangeLabels[usageRange]}</span>
-      </div>
-
-      <div class="led-strip">
-        <div class="blk">
-          <span class="k">估算 Token</span>
-          <span class="v">${formatCompact(a.rangeTokens)}</span>
-          <span class="sub">${formatCompact(a.rangeChars)} 字 · 均 ${avgTokPerTurn}/轮</span>
-        </div>
-        <div class="blk">
-          <span class="k">回复轮次</span>
-          <span class="v">${a.rangeTurns}</span>
-          <span class="sub">活跃均 ${avgTurnsPerActiveDay}/天 · 今日 ${a.todayStat.turns || 0}</span>
-        </div>
-        <div class="blk">
-          <span class="k">平均速率</span>
-          <span class="v good">${speedValStr}</span>
-          <span class="sub">峰值 ${peakTpsStr}</span>
-        </div>
-        <div class="blk">
-          <span class="k">首字延迟</span>
-          <span class="v">${avgTtftStr}</span>
-          <span class="sub">平均 TTFT</span>
-        </div>
-        <div class="blk">
-          <span class="k">活跃天数</span>
-          <span class="v">${a.activeDays} 天</span>
-          <span class="sub">连续 ${a.streak} 天 · 峰 ${formatCompact(a.peakDayTokens)}</span>
-        </div>
-      </div>
-
-      <div class="panel-card">
-        <div class="panel-head">
-          <div class="panel-title">
-            <span>${usageChartMode === 'daily' ? `近 ${a.dailySeries.length} 天用量趋势` : `${rangeLabels[usageRange]} 24 小时分布`}</span>
-            <span class="detail-pill" id="chartDetailPill">${hourlyHint}${escapeHtml(activeDetail)}</span>
+      bodyContentHtml = `
+        <div class="u-bento-card">
+          <div class="panel-head">
+            <div class="panel-title">
+              <span>${chartTitle}</span>
+              <span class="detail-pill" id="chartDetailPill">${escapeHtml(activeDetail)}</span>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+              ${
+                usageVisualType !== 'clock'
+                  ? `<div class="segs" id="chartMetricBar">
+                      <button class="opt ${usageMetric === 'tokens' ? 'active' : ''}" data-metric="tokens" type="button">Token</button>
+                      <button class="opt ${usageMetric === 'turns' ? 'active' : ''}" data-metric="turns" type="button">轮次</button>
+                    </div>`
+                  : ''
+              }
+              <div class="segs" id="chartVisualBar">
+                <button class="opt ${usageVisualType === 'wave' ? 'active' : ''}" data-visual="wave" type="button">脉冲波形</button>
+                <button class="opt ${usageVisualType === 'bars' ? 'active' : ''}" data-visual="bars" type="button">堆叠柱图</button>
+                <button class="opt ${usageVisualType === 'clock' ? 'active' : ''}" data-visual="clock" type="button">24H 刻盘</button>
+              </div>
+            </div>
           </div>
-          <div style="display:flex;gap:6px;align-items:center">
-            ${
-              usageChartMode === 'daily'
-                ? `<div class="segs" id="chartMetricBar">
-                    <button class="opt ${usageMetric === 'tokens' ? 'active' : ''}" data-metric="tokens" type="button">Token</button>
-                    <button class="opt ${usageMetric === 'turns' ? 'active' : ''}" data-metric="turns" type="button">轮次</button>
-                  </div>`
-                : ''
-            }
-            <div class="segs" id="chartModeBar">
-              <button class="opt ${usageChartMode === 'daily' ? 'active' : ''}" data-chart="daily" type="button">每日</button>
-              <button class="opt ${usageChartMode === 'hourly' ? 'active' : ''}" data-chart="hourly" type="button">时段</button>
+          <div id="trendChartHost">${chartVisualHtml}</div>
+        </div>
+
+        <div class="u-split-grid">
+          <div class="u-bento-card u-hm-card" id="hmCard" data-hm-palette="${escapeHtml(settings.heatmapPalette || 'emerald')}">
+            <div class="panel-head" style="margin-bottom:8px">
+              <span class="panel-title">活跃贡献矩阵 · 近 14 周</span>
+              <div class="hm-pal-bar" id="hmPaletteBar">${palDotsHtml}</div>
+            </div>
+            <div class="u-hm-matrix-wrap">
+              <div class="u-hm-months">${hmMonthsHtml}</div>
+              <div class="u-hm-body">
+                <div class="u-hm-dows"><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span><span>日</span></div>
+                <div class="u-hm-grid" id="hmGrid">${hmCellsHtml}</div>
+              </div>
+            </div>
+            <div class="hm-detail-bar" id="hmDetailBar">
+              <div style="display:flex;align-items:center;gap:6px;min-width:0">
+                <span id="hmDetailDate">${selHmObj.key} ${selHmObj.isToday ? '(今日)' : selHmObj.dowLabel}</span>
+                ${
+                  selHmObj.tokens > 0
+                    ? `<span id="hmDetailSrc" class="hm-src-tag ${selHmObj.source === 'history' ? 'history' : 'measured'}">${selHmObj.source === 'history' ? '历史同步' : '实测'}</span>`
+                    : `<span id="hmDetailSrc" class="hm-src-tag" hidden></span>`
+                }
+              </div>
+              <span id="hmDetailStats" style="color:var(--muted)">${selHmObj.turns} 轮 · ${formatCompact(selHmObj.tokens)} tok${selHmObj.cny > 0 ? ` · ≈${formatCny(selHmObj.cny)}` : ''}</span>
+              <span class="hm-legend">
+                少<span class="hm-swatch"></span><span class="hm-swatch lv-1"></span><span class="hm-swatch lv-2"></span><span class="hm-swatch lv-3"></span><span class="hm-swatch lv-4"></span>多
+              </span>
+            </div>
+          </div>
+
+          <div class="u-bento-card">
+            <div class="panel-head" style="margin-bottom:10px">
+              <span class="panel-title">模型分布环形图</span>
+              <button class="u-link-btn" id="jumpModelsBtn" type="button">全部模型与价值 →</button>
+            </div>
+            <div class="u-donut-box">
+              ${buildDonutSvg(a.modelList, a.rangeTokens, 104, 12)}
+              <div class="u-mini-models">${miniModelsHtml}</div>
             </div>
           </div>
         </div>
-        <div id="trendChartHost">${buildUsageTrendSvg(series, usageChartMode, usageMetric, activeBarIdx)}</div>
-      </div>
+      `;
+    } else if (usageSubView === 'models') {
+      const totalModelTok = Math.max(1, a.modelList.reduce((s, m) => s + m.tokens, 0));
+      const topModel = a.modelList[0]?.name || '--';
+      const fastestModel =
+        [...a.modelList].filter((m) => m.avgTps && m.avgTps > 0).sort((x, y) => y.avgTps - x.avgTps)[0] || null;
+      const avgCostPerTurn = a.rangeTurns > 0 ? a.totalApiCny / a.rangeTurns : 0;
 
-      <div class="analytics-split">
-        <div class="panel-card">
+      const lbRowsHtml =
+        a.modelList.length > 0
+          ? a.modelList
+              .slice(0, 10)
+              .map((m, idx) => {
+                const pct = Math.max(1, Math.round((m.tokens / totalModelTok) * 100));
+                const speedMeta = m.avgTps
+                  ? `实测 ${m.avgTps.toFixed(1)} tok/s${m.avgTtft ? ` · 首字 ${m.avgTtft.toFixed(2)}s` : ''}`
+                  : '历史会话归类估算';
+                return `
+                  <div class="u-lb-row" data-donut-hover="${idx}" data-donut-name="${escapeHtml(m.name)}" data-donut-pct="${pct}%">
+                    <div class="u-lb-top">
+                      <span class="u-lb-left">
+                        <span class="u-lb-rank">#${idx + 1}</span>
+                        <i class="pdot" style="background:${m.color}"></i>
+                        <span class="u-lb-name" title="${escapeHtml(m.name)}">${escapeHtml(m.name)}</span>
+                      </span>
+                      <span class="u-lb-cost" title="按 official API 均价 ¥${m.ratePer1M}/1M tokens 折算">≈ ${formatCny(m.cny)}</span>
+                    </div>
+                    <div class="u-lb-bar"><i style="width:${pct}%;background:${m.color}"></i></div>
+                    <div class="u-lb-meta">
+                      <span>${formatCompact(m.tokens)} tok (${pct}%) · ${m.turns} 轮</span>
+                      <span>${speedMeta} · 基准 ¥${m.ratePer1M}/M</span>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')
+          : '<div style="text-align:center;padding:34px 12px;color:var(--muted)">当前时间范围内暂无模型记录</div>';
+
+      bodyContentHtml = `
+        <div class="u-models-split">
+          <div class="u-bento-card u-value-summary">
+            <div class="panel-title" style="align-self:flex-start">API 价值占比总览</div>
+            ${buildDonutSvg(a.modelList, a.rangeTokens, 142, 15)}
+            <div style="font-size:11px;color:var(--muted)">总等价参考价值 <strong style="color:var(--amber);font-size:13px">${formatCny(a.totalApiCny)}</strong></div>
+            <div class="u-value-kv">
+              <div class="u-value-kv-item">
+                <span>主力模型</span>
+                <b title="${escapeHtml(topModel)}">${escapeHtml(topModel)}</b>
+              </div>
+              <div class="u-value-kv-item">
+                <span>最快实测</span>
+                <b title="${fastestModel ? escapeHtml(fastestModel.name) : '--'}">${fastestModel ? `${fastestModel.avgTps.toFixed(1)} t/s` : '待测速'}</b>
+              </div>
+              <div class="u-value-kv-item">
+                <span>单轮均价</span>
+                <b>${formatCny(avgCostPerTurn)}</b>
+              </div>
+              <div class="u-value-kv-item">
+                <span>覆盖模型</span>
+                <b>${a.modelList.length} 款</b>
+              </div>
+            </div>
+          </div>
+
+          <div class="u-bento-card">
+            <div class="panel-head" style="margin-bottom:9px">
+              <span class="panel-title">模型用量与速率排行榜</span>
+              <span style="font-size:11px;color:var(--muted)">${rangeLabels[usageRange]} · 共 ${a.modelList.length} 款</span>
+            </div>
+            <div class="u-lb-list">${lbRowsHtml}</div>
+          </div>
+        </div>
+      `;
+    } else {
+      // Sub-View 3: Live Recent Turns Feed Table
+      const recentList = Array.isArray(ledger.recent) ? [...ledger.recent] : [];
+      const feedRows = recentList.map((r) => ({
+        timeStr: new Date(r.ts).toLocaleTimeString('zh-CN', { hour12: false }),
+        dateTag: formatDateKey(new Date(r.ts)) === a.todayKey ? '今日' : formatDateKey(new Date(r.ts)).slice(5),
+        model: r.model || '豆包',
+        tokens: Number(r.tokens || 0),
+        chars: Number(r.chars || 0),
+        tps: r.tps,
+        ttft: r.ttft,
+        liveTag: '实测',
+      }));
+
+      // Fallback enrichment from active open conversation when ledger.recent is newly initialized
+      if (feedRows.length < 3 && Array.isArray(conversationSnapshot.turns)) {
+        const activeM = detectCurrentModelName();
+        const assistTurns = conversationSnapshot.turns
+          .map((t, i) => ({ t, i }))
+          .filter(({ t }) => t.role === 'assistant')
+          .reverse()
+          .slice(0, 12);
+        for (const { t, i } of assistTurns) {
+          feedRows.push({
+            timeStr: `对话 #${i + 1}`,
+            dateTag: '当前会话',
+            model: activeM,
+            tokens: t.tokens || 0,
+            chars: t.chars || 0,
+            tps: null,
+            ttft: null,
+            liveTag: '会话快照',
+          });
+        }
+      }
+
+      const feedModels = Array.from(new Set(feedRows.map((r) => r.model)));
+      if (feedModelFilter !== 'all' && !feedModels.includes(feedModelFilter)) {
+        feedModelFilter = 'all';
+      }
+      const filteredFeed =
+        feedModelFilter === 'all' ? feedRows : feedRows.filter((r) => r.model === feedModelFilter);
+
+      const pillsHtml = [
+        `<button class="u-feed-pill ${feedModelFilter === 'all' ? 'active' : ''}" data-feed-model="all" type="button">全部 (${feedRows.length})</button>`,
+        ...feedModels.slice(0, 6).map(
+          (mn) =>
+            `<button class="u-feed-pill ${feedModelFilter === mn ? 'active' : ''}" data-feed-model="${escapeHtml(mn)}" type="button">${escapeHtml(mn)}</button>`
+        ),
+      ].join('');
+
+      const rowsHtml =
+        filteredFeed.length > 0
+          ? filteredFeed
+              .map((r) => {
+                const col = a.modelColorMap.get(r.model) || MODEL_COLOR_PALETTE[0];
+                const cost = estimateApiReferenceCny(r.model, r.tokens).cny;
+                const speedHtml =
+                  r.tps != null
+                    ? `<span class="u-speed-badge">${Number(r.tps).toFixed(1)} t/s</span>`
+                    : `<span class="u-speed-badge muted">${r.liveTag}</span>`;
+                return `
+                  <tr>
+                    <td style="white-space:nowrap;color:var(--fg)">${escapeHtml(r.timeStr)} <span style="font-size:10px;color:var(--muted)">${escapeHtml(r.dateTag)}</span></td>
+                    <td><span style="display:inline-flex;align-items:center;gap:5px"><i class="pdot" style="background:${col}"></i>${escapeHtml(r.model)}</span></td>
+                    <td><strong style="color:var(--fg)">${formatCompact(r.tokens)}</strong> tok <span style="color:var(--muted)">· ${formatCompact(r.chars)} 字</span></td>
+                    <td>${r.ttft != null ? `${Number(r.ttft).toFixed(2)}s` : '--'}</td>
+                    <td>${speedHtml}</td>
+                    <td style="font-family:var(--code);color:var(--amber)">${formatCny(cost)}</td>
+                  </tr>
+                `;
+              })
+              .join('')
+          : '<tr><td colspan="6" style="text-align:center;padding:28px;color:var(--muted)">完成一次回复后，这里将实时记录每轮速率、首字延迟与 Token 消耗</td></tr>';
+
+      bodyContentHtml = `
+        <div class="u-bento-card">
           <div class="panel-head" style="margin-bottom:8px">
-            <span class="panel-title">近 5 周活跃热力图</span>
-            <span class="hm-legend">
-              少
-              <span class="hm-swatch hm-0"></span>
-              <span class="hm-swatch hm-1"></span>
-              <span class="hm-swatch hm-2"></span>
-              <span class="hm-swatch hm-3"></span>
-              <span class="hm-swatch hm-4"></span>
-              多
-            </span>
+            <span class="panel-title">最近回复测速明细</span>
+            <span style="font-size:11px;color:var(--muted)">保留最近 60 条本机实测明细</span>
           </div>
-          <div class="hm-week-head"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
-          <div class="hm-grid-cal" id="hmGrid">${hmHtml}</div>
-          <div class="hm-detail-bar" id="hmDetailBar">
-            <span id="hmDetailDate">${selHmObj.key}${selHmObj.isToday ? ' (今日)' : ''}</span>
-            <span id="hmDetailStats" style="color:var(--muted)">${selHmObj.turns} 轮 · ${formatCompact(selHmObj.tokens)} tok · ${formatCompact(selHmObj.chars)} 字</span>
+          <div class="u-feed-filters" id="feedFilterBar">${pillsHtml}</div>
+          <div class="u-feed-wrap">
+            <table class="u-feed-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>模型</th>
+                  <th>输出规模</th>
+                  <th>首字 TTFT</th>
+                  <th>流式速率</th>
+                  <th>API 折算</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
           </div>
         </div>
+      `;
+    }
 
-        <div class="panel-card">
-          <div class="panel-head" style="margin-bottom:10px">
-            <span class="panel-title">模型分布与速率</span>
-            <span style="font-size:11px;color:var(--muted)">按 Token 占比</span>
+    els.modalBody.innerHTML = `
+      <div class="u-topbar">
+        <div class="segs" id="usageSubViewBar">
+          <button class="opt ${usageSubView === 'overview' ? 'active' : ''}" data-subview="overview" type="button">◈ 总览趋势</button>
+          <button class="opt ${usageSubView === 'models' ? 'active' : ''}" data-subview="models" type="button">◎ 模型与价值</button>
+          <button class="opt ${usageSubView === 'feed' ? 'active' : ''}" data-subview="feed" type="button">≡ 实时明细</button>
+        </div>
+        <div class="u-topbar-right">
+          <button class="u-scope-btn ${a.useMerged ? 'merged' : ''}" id="usageScopeBtn" type="button" title="切换是否融合豆包本机 IndexedDB 历史会话活跃统计（仅只读计数与时间戳，不读取任何标题与对话内容）">${escapeHtml(scopeBtnLabel)}</button>
+          <div class="segs" id="usageRangeBar">
+            ${Object.entries(rangeLabels)
+              .map(([k, lbl]) => `<button class="opt ${usageRange === k ? 'active' : ''}" data-range="${k}" type="button">${lbl}</button>`)
+              .join('')}
           </div>
-          <div class="model-list">${modelsHtml}</div>
         </div>
       </div>
+
+      ${heroHtml}
+      ${bodyContentHtml}
 
       <div class="usage-footer">
-        <span style="font-size:11px;color:var(--muted)">所有统计仅保存在本机存储，不上传任何对话内容</span>
+        <span style="font-size:11px;color:var(--muted)">仅本机只读统计，不读取或上传任何对话标题与正文</span>
         <div class="usage-actions">
-          <button class="action-btn sm" id="exportStatsBtn" type="button">导出统计 JSON</button>
+          <button class="action-btn sm" id="exportCsvBtn" type="button">导出 CSV</button>
+          <button class="action-btn sm" id="exportStatsBtn" type="button">导出 JSON</button>
           <button class="action-btn sm ${clearConfirmArmed ? 'danger-armed' : ''}" id="clearStatsBtn" type="button">${clearConfirmArmed ? '再次点击确认清空' : '清空本地统计'}</button>
         </div>
       </div>
     `;
 
+    // Bind Top Control Bar events
+    els.modalBody.querySelector('#usageSubViewBar')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-subview]');
+      if (!btn) return;
+      usageSubView = btn.dataset.subview || 'overview';
+      hoveredBarIdx = null;
+      renderUsageView();
+    });
+
     els.modalBody.querySelector('#usageRangeBar')?.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-range]');
       if (!btn) return;
-      usageRange = btn.dataset.range || '7d';
+      usageRange = btn.dataset.range || '30d';
       hoveredBarIdx = null;
       clearConfirmArmed = false;
       renderUsageView();
     });
 
-    els.modalBody.querySelector('#chartModeBar')?.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-chart]');
+    els.modalBody.querySelector('#usageScopeBtn')?.addEventListener('click', () => {
+      settings.usageScope = settings.usageScope === 'measured' ? 'merged' : 'measured';
+      saveSettings();
+      if (settings.usageScope === 'merged') syncDoubaoIndexedDbHistory(false);
+      hoveredBarIdx = null;
+      renderUsageView();
+    });
+
+    els.modalBody.querySelector('#chartVisualBar')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-visual]');
       if (!btn) return;
-      usageChartMode = btn.dataset.chart || 'daily';
+      usageVisualType = btn.dataset.visual || 'wave';
       hoveredBarIdx = null;
       renderUsageView();
     });
@@ -4904,39 +6543,113 @@
       renderUsageView();
     });
 
+    els.modalBody.querySelector('#jumpModelsBtn')?.addEventListener('click', () => {
+      usageSubView = 'models';
+      renderUsageView();
+    });
+
+    els.modalBody.querySelector('#feedFilterBar')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-feed-model]');
+      if (!btn) return;
+      feedModelFilter = btn.dataset.feedModel || 'all';
+      renderUsageView();
+    });
+
+    // Interactive chart hover (in-place crosshair / bar highlight / pill text)
     const chartHost = els.modalBody.querySelector('#trendChartHost');
-    const highlightBarInPlace = (idx) => {
-      if (!Number.isInteger(idx) || idx < 0 || idx >= series.length) return;
+    const highlightPointInPlace = (idx) => {
+      if (!Number.isInteger(idx) || idx < 0 || idx >= activeSeries.length) return;
       hoveredBarIdx = idx;
-      chartHost?.querySelectorAll('.trend-bar-visual').forEach((el) => {
-        const isHit = Number(el.dataset.barVisualIdx) === idx;
-        const isPos = el.dataset.barPos === '1';
-        el.classList.toggle('bar-active', isHit && isPos);
-        el.classList.toggle('bar-active-zero', isHit && !isPos);
-      });
       const pill = els.modalBody.querySelector('#chartDetailPill');
-      if (pill && series[idx]) {
-        pill.textContent = `${hourlyHint}${series[idx].detail}`;
+      if (pill && activeSeries[idx]) pill.textContent = activeSeries[idx].detail;
+
+      if (usageVisualType === 'wave') {
+        const hit = chartHost?.querySelector(`.wave-hit[data-bar-idx="${idx}"]`);
+        if (hit) {
+          const px = hit.dataset.ptX;
+          const py = hit.dataset.ptY;
+          const ch = chartHost.querySelector('#waveCrosshair');
+          const halo = chartHost.querySelector('#waveActiveHalo');
+          const dot = chartHost.querySelector('#waveActiveDot');
+          if (ch) {
+            ch.setAttribute('x1', px);
+            ch.setAttribute('x2', px);
+          }
+          if (halo) {
+            halo.setAttribute('cx', px);
+            halo.setAttribute('cy', py);
+          }
+          if (dot) {
+            dot.setAttribute('cx', px);
+            dot.setAttribute('cy', py);
+          }
+        }
+      } else if (usageVisualType === 'bars') {
+        chartHost?.querySelectorAll('.trend-bar-visual').forEach((el) => {
+          const isHit = Number(el.dataset.barVisualIdx) === idx;
+          el.classList.toggle('bar-active', isHit);
+          el.classList.toggle('bar-dim', !isHit);
+        });
       }
     };
+
     chartHost?.addEventListener('mouseover', (e) => {
-      const bar = e.target.closest('[data-bar-idx]');
-      if (!bar) return;
-      const idx = Number(bar.dataset.barIdx);
-      if (idx !== hoveredBarIdx) highlightBarInPlace(idx);
+      const hit = e.target.closest('[data-bar-idx]');
+      if (!hit) return;
+      const idx = Number(hit.dataset.barIdx);
+      if (idx !== hoveredBarIdx) highlightPointInPlace(idx);
     });
     chartHost?.addEventListener('mouseleave', () => {
       hoveredBarIdx = null;
-      highlightBarInPlace(defaultBarIdx);
+      chartHost?.querySelectorAll('.trend-bar-visual').forEach((el) => el.classList.remove('bar-dim'));
+      highlightPointInPlace(defaultBarIdx);
       hoveredBarIdx = null;
     });
-    chartHost?.addEventListener('click', (e) => {
-      const bar = e.target.closest('[data-bar-idx]');
-      if (bar) highlightBarInPlace(Number(bar.dataset.barIdx));
+
+    // 5-Palette instant switcher on 14-week GitHub Heatmap
+    const hmCard = els.modalBody.querySelector('#hmCard');
+    els.modalBody.querySelector('#hmPaletteBar')?.addEventListener('click', (e) => {
+      const dot = e.target.closest('[data-palette]');
+      if (!dot) return;
+      const pal = dot.dataset.palette || 'emerald';
+      settings.heatmapPalette = pal;
+      saveSettings();
+      if (hmCard) hmCard.dataset.hmPalette = pal;
+      els.modalBody.querySelectorAll('#hmPaletteBar .hm-pal-dot').forEach((b) => {
+        b.classList.toggle('active', b.dataset.palette === pal);
+      });
     });
 
+    // Heatmap hover & click day detail inspection
     const hmDayMap = new Map(a.heatmapDays.filter((d) => !d.isFuture).map((d) => [d.key, d]));
     const hmGrid = els.modalBody.querySelector('#hmGrid');
+    const updateHmDetailBar = (d) => {
+      if (!d) return;
+      const dateEl = els.modalBody.querySelector('#hmDetailDate');
+      const srcEl = els.modalBody.querySelector('#hmDetailSrc');
+      const statsEl = els.modalBody.querySelector('#hmDetailStats');
+      if (dateEl) dateEl.textContent = `${d.key} ${d.isToday ? '(今日)' : d.dowLabel}`;
+      if (srcEl) {
+        if (d.tokens > 0) {
+          srcEl.hidden = false;
+          srcEl.className = `hm-src-tag ${d.source === 'history' ? 'history' : 'measured'}`;
+          srcEl.textContent = d.source === 'history' ? '历史同步' : '实测';
+        } else {
+          srcEl.hidden = true;
+        }
+      }
+      if (statsEl) {
+        const modelBit = d.topModel ? ` · ${d.topModel}` : '';
+        statsEl.textContent = `${d.turns} 轮 · ${formatCompact(d.tokens)} tok${d.cny > 0 ? ` · ≈${formatCny(d.cny)}` : ''}${modelBit}`;
+      }
+    };
+    hmGrid?.addEventListener('mouseover', (e) => {
+      const cell = e.target.closest('[data-hm-key]');
+      if (cell) updateHmDetailBar(hmDayMap.get(cell.dataset.hmKey));
+    });
+    hmGrid?.addEventListener('mouseleave', () => {
+      updateHmDetailBar(hmDayMap.get(selectedHeatmapDay));
+    });
     hmGrid?.addEventListener('click', (e) => {
       const cell = e.target.closest('[data-hm-key]');
       if (!cell) return;
@@ -4946,14 +6659,75 @@
       hmGrid.querySelectorAll('[data-hm-key]').forEach((el) => {
         el.classList.toggle('hm-selected', el.dataset.hmKey === d.key);
       });
-      const dateEl = els.modalBody.querySelector('#hmDetailDate');
-      const statsEl = els.modalBody.querySelector('#hmDetailStats');
-      if (dateEl) dateEl.textContent = `${d.key}${d.isToday ? ' (今日)' : ''}`;
-      if (statsEl) statsEl.textContent = `${d.turns} 轮 · ${formatCompact(d.tokens)} tok · ${formatCompact(d.chars)} 字`;
+      updateHmDetailBar(d);
     });
 
+    // Interactive SVG Donut hover sync (arc <-> model rows)
+    const donutWrap = els.modalBody.querySelector('#uDonutWrap');
+    const centerValEl = els.modalBody.querySelector('#donutCenterVal');
+    const centerSubEl = els.modalBody.querySelector('#donutCenterSub');
+    const defaultDonutVal = formatCompact(a.rangeTokens);
+    const defaultDonutSub = a.modelList.length > 0 ? `${a.modelList.length} 款模型` : 'TOKENS';
+    const highlightDonutIdx = (idx, name, pctStr) => {
+      donutWrap?.querySelectorAll('.donut-seg').forEach((seg) => {
+        seg.classList.toggle('dim', idx != null && Number(seg.dataset.donutIdx) !== idx);
+      });
+      if (centerValEl && centerSubEl) {
+        if (idx != null) {
+          centerValEl.textContent = pctStr || defaultDonutVal;
+          centerSubEl.textContent = name || defaultDonutSub;
+        } else {
+          centerValEl.textContent = defaultDonutVal;
+          centerSubEl.textContent = defaultDonutSub;
+        }
+      }
+    };
+    donutWrap?.addEventListener('mouseover', (e) => {
+      const seg = e.target.closest('.donut-seg');
+      if (seg) highlightDonutIdx(Number(seg.dataset.donutIdx), seg.dataset.donutName, seg.dataset.donutPct);
+    });
+    donutWrap?.addEventListener('mouseleave', () => highlightDonutIdx(null));
+    els.modalBody.querySelectorAll('[data-donut-hover]').forEach((row) => {
+      row.addEventListener('mouseenter', () =>
+        highlightDonutIdx(Number(row.dataset.donutHover), row.dataset.donutName, row.dataset.donutPct)
+      );
+      row.addEventListener('mouseleave', () => highlightDonutIdx(null));
+    });
+
+    // Export CSV (UTF-8 BOM for Excel)
+    els.modalBody.querySelector('#exportCsvBtn')?.addEventListener('click', () => {
+      const keys = Object.keys(a.effectiveDailyMap).sort();
+      const lines = ['date,source,turns,tokens,chars,api_ref_cny,avg_tps,avg_ttft_s,top_model'];
+      for (const k of keys) {
+        const st = a.effectiveDailyMap[k];
+        const topM = st.models
+          ? Object.entries(st.models).sort((x, y) => (y[1]?.tokens || 0) - (x[1]?.tokens || 0))[0]?.[0] || ''
+          : '';
+        let dayCny = 0;
+        if (st.models) {
+          for (const [mn, mv] of Object.entries(st.models)) dayCny += estimateApiReferenceCny(mn, mv.tokens || 0).cny;
+        }
+        const avgTps = st.tpsCount > 0 ? (st.tpsSum / st.tpsCount).toFixed(1) : '';
+        const avgTtft = st.ttftCount > 0 ? (st.ttftSum / st.ttftCount).toFixed(2) : '';
+        const safeModel = `"${String(topM).replace(/"/g, '""')}"`;
+        lines.push(`${k},${st.source},${st.turns},${st.tokens},${st.chars},${dayCny.toFixed(4)},${avgTps},${avgTtft},${safeModel}`);
+      }
+      triggerDownload(
+        `doubao-usage-stats-${formatDateKey()}.csv`,
+        `\uFEFF${lines.join('\n')}`,
+        'text/csv;charset=utf-8'
+      );
+      showToast('已开始下载用量统计 CSV');
+    });
+
+    // Export JSON
     els.modalBody.querySelector('#exportStatsBtn')?.addEventListener('click', () => {
-      const payload = { exportedAt: new Date().toISOString(), version: VERSION, ledger };
+      const payload = {
+        exportedAt: new Date().toISOString(),
+        version: VERSION,
+        scope: settings.usageScope,
+        ledger,
+      };
       triggerDownload(
         `doubao-usage-stats-${formatDateKey()}.json`,
         JSON.stringify(payload, null, 2),
@@ -4962,6 +6736,7 @@
       showToast('已开始下载用量统计 JSON');
     });
 
+    // 2-step Clear local measured ledger
     els.modalBody.querySelector('#clearStatsBtn')?.addEventListener('click', () => {
       if (!clearConfirmArmed) {
         clearConfirmArmed = true;
@@ -4981,6 +6756,7 @@
       ledger = {
         daily: {},
         models: {},
+        recent: [],
         totalTurns: 0,
         totalTokens: 0,
         totalChars: 0,
@@ -4991,7 +6767,13 @@
         ttftCount: 0,
       };
       saveLedger();
-      showToast('已清空本地用量统计');
+      if (settings.usageScope === 'merged' && idbHistoryState.totalConvs > 0) {
+        settings.usageScope = 'measured';
+        saveSettings();
+        showToast('已清空本机实测账本（可随时重新开启豆包历史融合）');
+      } else {
+        showToast('已清空本地用量统计');
+      }
       renderUsageView();
     });
   }
@@ -5044,13 +6826,23 @@
 
   function syncHeaderUpdatePill() {
     if (!els.headUpdateBtn) return;
-    if (updateState.hasUpdate) {
-      els.headUpdateBtn.hidden = false;
+    els.headUpdateBtn.hidden = false;
+    const syncIcon =
+      '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v3h-3"/></svg>';
+    if (updateState.checking) {
+      els.headUpdateBtn.className = 'head-update-pill checking';
+      els.headUpdateBtn.innerHTML = `${syncIcon}<span>检查中…</span>`;
+      els.headUpdateBtn.title = '正在连接 GitHub 检查更新';
+    } else if (updateState.hasUpdate) {
+      els.headUpdateBtn.className = 'head-update-pill has-new';
       els.headUpdateBtn.textContent = updateState.hasReleaseUpdate
         ? `↑ 更新 v${updateState.latestVersion}`
-        : `↑ 有 ${updateState.behindCount} 处新提交`;
+        : `↑ ${updateState.behindCount} 处更新`;
+      els.headUpdateBtn.title = '发现 GitHub 新版本，点击前往更新';
     } else {
-      els.headUpdateBtn.hidden = true;
+      els.headUpdateBtn.className = 'head-update-pill';
+      els.headUpdateBtn.innerHTML = `${syncIcon}<span>检查更新</span>`;
+      els.headUpdateBtn.title = `当前 v${VERSION} · 点击检查 ${GITHUB_REPO} 更新`;
     }
   }
 
@@ -5529,7 +7321,7 @@
     if (activeTab === 'session') {
       patchOrUpdateSessionTab();
     } else if (activeTab === 'usage') {
-      const sig = `${ledger.totalTurns}:${ledger.totalTokens}:${ledger.totalChars}`;
+      const sig = `${ledger.totalTurns}:${ledger.totalTokens}:${ledger.totalChars}:${idbHistoryState.totalConvs}:${settings.usageScope}:${settings.heatmapPalette}:${usageSubView}:${usageVisualType}:${usageRange}:${usageMetric}`;
       if (sig !== lastModalUsageSig) {
         const prevScroll = els.modalBody ? els.modalBody.scrollTop : 0;
         renderUsageView();
