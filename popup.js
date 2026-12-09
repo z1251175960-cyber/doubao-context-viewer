@@ -1,4 +1,4 @@
-const LOCAL_VERSION = '1.8.0';
+const LOCAL_VERSION = '1.9.0';
 const GITHUB_REPO_URL = 'https://github.com/z1251175960-cyber/doubao-context-viewer';
 const GITHUB_API_LATEST =
   'https://api.github.com/repos/z1251175960-cyber/doubao-context-viewer/releases/latest';

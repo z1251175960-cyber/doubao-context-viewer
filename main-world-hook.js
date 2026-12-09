@@ -1,5 +1,5 @@
 (() => {
-  const HOOK_VERSION = 5;
+  const HOOK_VERSION = 6;
   if (window.__DBCV_MAIN_HOOK_VER__ === HOOK_VERSION) return;
   window.__DBCV_MAIN_HOOK_VER__ = HOOK_VERSION;
   window.__DBCV_MAIN_HOOKED__ = true;
@@ -469,6 +469,272 @@
     return null;
   }
 
+  function fnv1aHex(str) {
+    const s = String(str || '');
+    let h = 0x811c9dc5;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16).padStart(8, '0');
+  }
+
+  function parseSafeJson(val) {
+    if (!val) return null;
+    if (typeof val === 'object') return val;
+    if (typeof val === 'string') {
+      const t = val.trim();
+      if ((t.startsWith('{') || t.startsWith('[')) && t.length < 200000) {
+        try {
+          return JSON.parse(t);
+        } catch {}
+      }
+    }
+    return null;
+  }
+
+  function formatLocalDateKey(ms) {
+    const d = new Date(ms);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  function extractOfficialTurnExt(m) {
+    const out = {
+      officialCtx: null,
+      officialModel: '',
+      officialQuota: null,
+      officialTtftSec: null,
+      createTimeMs: null,
+    };
+    const rawCt = Number(m?.create_time || m?.update_time || 0);
+    if (Number.isFinite(rawCt) && rawCt > 1e9) {
+      out.createTimeMs = rawCt > 1e12 ? Math.round(rawCt) : Math.round(rawCt * 1000);
+    }
+    const ext = m?.ext;
+    if (!ext || typeof ext !== 'object') return out;
+
+    const cu = parseSafeJson(ext.context_window_usage);
+    if (cu && typeof cu === 'object') {
+      const numOrZero = (v) => {
+        const n = Number(v);
+        return Number.isFinite(n) && n >= 0 ? Math.round(n) : 0;
+      };
+      const systemPrompt = numOrZero(cu.system_prompt);
+      const messages = numOrZero(cu.messages);
+      const skills = numOrZero(cu.skills);
+      const tools = numOrZero(cu.tools);
+      const totalUsed = systemPrompt + messages + skills + tools;
+      const winRaw = Number(cu.total_window_size);
+      const totalWindowSize = Number.isFinite(winRaw) && winRaw >= 4000 ? Math.round(winRaw) : null;
+      if (totalUsed > 0) {
+        out.officialCtx = {
+          systemPrompt,
+          messages,
+          skills,
+          tools,
+          totalWindowSize,
+          totalUsed,
+        };
+      }
+    }
+
+    const md = parseSafeJson(ext.commerce_model_data_v1);
+    if (md && typeof md === 'object') {
+      const rawName =
+        (Array.isArray(md.model_names) && typeof md.model_names[0] === 'string' && md.model_names[0]) ||
+        (Array.isArray(md.items) && typeof md.items[0]?.value === 'string' && md.items[0].value) ||
+        '';
+      if (rawName) {
+        out.officialModel = rawName.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 48);
+      }
+    }
+
+    const qu = parseSafeJson(ext.commerce_usage_data_v1);
+    if (qu && typeof qu === 'object') {
+      const sumLabel = String(qu.summary?.label || '').trim();
+      const sumVal = String(qu.summary?.value ?? '').trim();
+      const itemLabel = String(qu.items?.[0]?.label || '').trim();
+      const itemVal = String(qu.items?.[0]?.value ?? '').trim();
+      const compactFull = String(qu.compact_full_text || qu.compact_title || '').trim();
+      if (sumLabel === '免费' || /免费|减免/.test(`${sumLabel} ${itemLabel} ${compactFull}`)) {
+        out.officialQuota = { free: true, cost: 0, label: '免费' };
+      } else {
+        const rawCostStr = sumVal || itemVal;
+        const parsedCost = rawCostStr ? Number(rawCostStr.replace(/,/g, '')) : NaN;
+        if (Number.isFinite(parsedCost) && parsedCost > 0) {
+          const rounded = Number(parsedCost.toFixed(2));
+          out.officialQuota = { free: false, cost: rounded, label: `-${rounded} 额度` };
+        }
+      }
+    }
+
+    const tc = parseSafeJson(ext.tea_tags_time_cost);
+    if (tc && typeof tc === 'object') {
+      const fpMs = Number(tc.first_packet_cost_time);
+      if (Number.isFinite(fpMs) && fpMs > 0 && fpMs < 120000) {
+        out.officialTtftSec = Number((fpMs / 1000).toFixed(2));
+      }
+    }
+
+    return out;
+  }
+
+  function extractMessageBlocksSummary(m) {
+    const role = Number(m?.user_type) === 1 ? 'user' : 'assistant';
+    let blocks = [];
+    if (Array.isArray(m?.content_blocks_v2) && m.content_blocks_v2.length) {
+      blocks = m.content_blocks_v2;
+    } else if (Array.isArray(m?.content_block) && m.content_block.length) {
+      blocks = m.content_block;
+    } else if (Array.isArray(m?.content_blocks) && m.content_blocks.length) {
+      blocks = m.content_blocks;
+    } else if (typeof m?.content === 'string' && m.content.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(m.content);
+        if (Array.isArray(parsed?.content_block)) blocks = parsed.content_block;
+        else if (Array.isArray(parsed?.content_blocks_v2)) blocks = parsed.content_blocks_v2;
+      } catch {}
+    } else if (m?.content && typeof m.content === 'object') {
+      if (Array.isArray(m.content.content_block)) blocks = m.content.content_block;
+      else if (Array.isArray(m.content.content_blocks_v2)) blocks = m.content.content_blocks_v2;
+    }
+
+    const answerParts = [];
+    const askParts = [];
+    const thinkingParts = [];
+    let toolChars = 0;
+    let toolTokens = 0;
+    let toolCount = 0;
+
+    const addToolText = (str) => {
+      if (!str) return;
+      const s = String(str);
+      if (!s) return;
+      const est = estimateTokensFast(s);
+      toolChars += est.chars;
+      toolTokens += est.tokens;
+    };
+
+    for (let j = 0; j < blocks.length; j++) {
+      const b = blocks[j];
+      if (!b || typeof b !== 'object') continue;
+      const bt = Number(b.block_type);
+      const inFold = Boolean(b.parent_id || b.control_info?.collapse_block_id);
+
+      if (bt === 10000) {
+        const txt = String(b.content?.text_block?.text || '').trim();
+        if (!txt) continue;
+        if (role === 'user' || !inFold) answerParts.push(txt);
+        else thinkingParts.push(txt);
+      } else if (bt === 10040) {
+        const txt = String(b.content?.thinking_block?.content || '').trim();
+        if (txt) thinkingParts.push(txt);
+      } else if (bt === 10019) {
+        toolCount += 1;
+        const fo = b.content?.file_operation_block || {};
+        const opStr = String(fo.display_content?.operation || '');
+        const resStr = String(fo.display_content?.result || '');
+        const contentStr = String(fo.content || '');
+        addToolText(fo.path);
+        addToolText(fo.header?.summary);
+        addToolText(opStr);
+        addToolText(resStr);
+        if (contentStr && contentStr !== resStr) addToolText(contentStr);
+      } else if (bt === 10024) {
+        toolCount += 1;
+        const gt = b.content?.generic_tool_block || {};
+        addToolText(gt.tool_name);
+        addToolText(gt.title);
+        addToolText(gt.summary);
+        addToolText(gt.input);
+        addToolText(gt.output);
+      } else if (bt === 10025) {
+        toolCount += 1;
+        const sq = b.content?.search_query_result_block || {};
+        addToolText(sq.summary);
+        if (Array.isArray(sq.queries)) {
+          for (let q = 0; q < sq.queries.length; q++) addToolText(sq.queries[q]);
+        }
+        if (Array.isArray(sq.results)) {
+          for (let r = 0; r < sq.results.length; r++) {
+            const tc = sq.results[r]?.text_card;
+            if (!tc || typeof tc !== 'object') continue;
+            addToolText(tc.title);
+            addToolText(tc.summary);
+            addToolText(tc.sitename);
+          }
+        }
+      } else if (bt === 10006) {
+        toolCount += 1;
+        const lr = b.content?.link_reader_block || {};
+        addToolText(lr.url);
+        addToolText(lr.summary);
+        addToolText(lr.description);
+      } else if (bt === 10068) {
+        toolCount += 1;
+        const gui = b.content?.gui_tool_block || {};
+        addToolText(gui.tool_name);
+        addToolText(gui.header?.summary);
+        toolTokens += 85;
+      } else if (bt === 10083) {
+        toolCount += 1;
+        const cua = b.content?.cua_code_block || {};
+        addToolText(cua.header?.name);
+        addToolText(cua.header?.summary);
+        addToolText(cua.content);
+        if (cua.image?.uri || cua.image?.url) toolTokens += 120;
+      } else if (bt === 10084) {
+        const mediaArr = b.content?.rich_media_layout_block?.media;
+        const cnt = Array.isArray(mediaArr) ? Math.max(1, mediaArr.length) : 1;
+        toolTokens += cnt * 120;
+      } else if (bt === 10052) {
+        const atts = b.content?.attachment_block?.attachments;
+        const cnt = Array.isArray(atts) ? Math.max(1, atts.length) : 1;
+        toolTokens += cnt * 150;
+        if (Array.isArray(atts)) {
+          for (let a = 0; a < atts.length; a++) addToolText(atts[a]?.local_item?.name);
+        }
+      } else if (bt === 10063) {
+        const lf = b.content?.local_file_block || {};
+        addToolText(lf.name);
+        toolTokens += 120;
+      } else if (bt === 10082) {
+        const ask = b.content?.interaction_ask_block || {};
+        if (Array.isArray(ask.questions)) {
+          for (let q = 0; q < ask.questions.length; q++) {
+            const title = String(ask.questions[q]?.title || '').trim();
+            if (title) askParts.push(title);
+          }
+        }
+      } else if (bt === 2074) {
+        const crs = b.content?.creation_block?.creations;
+        const cnt = Array.isArray(crs) ? Math.max(1, crs.length) : 1;
+        toolTokens += cnt * 180;
+      }
+    }
+
+    if (!answerParts.length && askParts.length) {
+      answerParts.push(...askParts);
+    }
+
+    if (!blocks.length && typeof m?.content === 'string') {
+      const trimmed = m.content.trim();
+      if (trimmed && !trimmed.startsWith('{')) answerParts.push(trimmed);
+    }
+
+    return {
+      role,
+      answerText: answerParts.join('\n\n').trim(),
+      thinkingText: thinkingParts.join('\n\n').trim(),
+      toolChars,
+      toolTokens,
+      toolCount,
+    };
+  }
+
   function readConversationFromStore(req) {
     const msgStore = getUseMessageStore(req);
     if (!msgStore?.getState) return null;
@@ -511,110 +777,131 @@
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
       if (!m || typeof m !== 'object') continue;
-      const role = Number(m.user_type) === 1 ? 'user' : 'assistant';
-
-      let blocks = [];
-      if (Array.isArray(m.content_blocks_v2) && m.content_blocks_v2.length) {
-        blocks = m.content_blocks_v2;
-      } else if (Array.isArray(m.content_block) && m.content_block.length) {
-        blocks = m.content_block;
-      } else if (typeof m.content === 'string' && m.content.trim().startsWith('{')) {
-        try {
-          const parsed = JSON.parse(m.content);
-          if (Array.isArray(parsed?.content_block)) blocks = parsed.content_block;
-        } catch {}
-      } else if (m.content && typeof m.content === 'object' && Array.isArray(m.content.content_block)) {
-        blocks = m.content.content_block;
+      const summary = extractMessageBlocksSummary(m);
+      const official = extractOfficialTurnExt(m);
+      if (!summary.answerText && !summary.thinkingText && summary.toolTokens <= 0 && !official.officialCtx) {
+        continue;
       }
-
-      const answerParts = [];
-      const thinkingParts = [];
-      let toolChars = 0;
-      let toolTokens = 0;
-      let toolCount = 0;
-
-      const addToolText = (str) => {
-        if (!str) return;
-        const s = String(str);
-        if (!s) return;
-        const est = estimateTokensFast(s);
-        toolChars += est.chars;
-        toolTokens += est.tokens;
-      };
-
-      for (let j = 0; j < blocks.length; j++) {
-        const b = blocks[j];
-        if (!b || typeof b !== 'object') continue;
-        const bt = Number(b.block_type);
-        const inFold = Boolean(b.parent_id || b.control_info?.collapse_block_id);
-
-        if (bt === 10000) {
-          const txt = String(b.content?.text_block?.text || '').trim();
-          if (!txt) continue;
-          if (role === 'user' || !inFold) answerParts.push(txt);
-          else thinkingParts.push(txt);
-        } else if (bt === 10040) {
-          const txt = String(b.content?.thinking_block?.content || '').trim();
-          if (txt) thinkingParts.push(txt);
-        } else if (bt === 10019) {
-          toolCount += 1;
-          const fo = b.content?.file_operation_block || {};
-          const opStr = String(fo.display_content?.operation || '');
-          const resStr = String(fo.display_content?.result || '');
-          const contentStr = String(fo.content || '');
-          addToolText(fo.path);
-          addToolText(fo.header?.summary);
-          addToolText(opStr);
-          addToolText(resStr);
-          if (contentStr && contentStr !== resStr) addToolText(contentStr);
-        } else if (bt === 10024) {
-          toolCount += 1;
-          const gt = b.content?.generic_tool_block || {};
-          addToolText(gt.tool_name);
-          addToolText(gt.title);
-          addToolText(gt.summary);
-          addToolText(gt.input);
-          addToolText(gt.output);
-        } else if (bt === 10006) {
-          toolCount += 1;
-          const lr = b.content?.link_reader_block || {};
-          addToolText(lr.url);
-          addToolText(lr.summary);
-          addToolText(lr.description);
-        } else if (bt === 10068) {
-          toolCount += 1;
-          const gui = b.content?.gui_tool_block || {};
-          addToolText(gui.tool_name);
-          addToolText(gui.header?.summary);
-          toolTokens += 85;
-        } else if (bt === 10084) {
-          const mediaArr = b.content?.rich_media_layout_block?.media;
-          const cnt = Array.isArray(mediaArr) ? Math.max(1, mediaArr.length) : 1;
-          toolTokens += cnt * 120;
-        }
-      }
-
-      if (!blocks.length && typeof m.content === 'string') {
-        const trimmed = m.content.trim();
-        if (trimmed && !trimmed.startsWith('{')) answerParts.push(trimmed);
-      }
-
-      const answerText = answerParts.join('\n\n').trim();
-      const thinkingText = thinkingParts.join('\n\n').trim();
-      if (!answerText && !thinkingText && toolTokens <= 0) continue;
 
       turns.push({
-        role,
+        role: summary.role,
         domId: String(m.message_id || m.local_message_id || '').slice(0, 48),
-        text: answerText,
-        thinkingText,
-        toolChars,
-        toolTokens,
-        toolCount,
+        text: summary.answerText,
+        thinkingText: summary.thinkingText,
+        toolChars: summary.toolChars,
+        toolTokens: summary.toolTokens,
+        toolCount: summary.toolCount,
+        officialCtx: official.officialCtx,
+        officialModel: official.officialModel,
+        officialQuota: official.officialQuota,
+        officialTtftSec: official.officialTtftSec,
+        createTimeMs: official.createTimeMs,
       });
     }
 
     return turns.length > 0 ? { route: `${location.pathname}${location.search}`, turns } : null;
+  }
+
+  function readStoreHistorySummary(req) {
+    const msgStore = getUseMessageStore(req);
+    if (!msgStore?.getState) return null;
+    const st = msgStore.getState();
+    if (!st || typeof st !== 'object') return null;
+
+    const cids = new Set([
+      ...Object.keys(st.messageMap || {}),
+      ...Object.keys(st.localMessageMap || {}),
+    ]);
+    if (!cids.size) return null;
+
+    const daily = {};
+    const convHashes = [];
+    const nowMaxMs = Date.now() + 86400000;
+    let totalAssistTurns = 0;
+
+    for (const cid of cids) {
+      if (!cid) continue;
+      const mergedMap = {
+        ...(st.localMessageMap?.[cid] || {}),
+        ...(st.messageMap?.[cid] || {}),
+      };
+      const msgs = Object.values(mergedMap);
+      if (!msgs.length) continue;
+
+      let convHasValidTurn = false;
+      for (let i = 0; i < msgs.length; i++) {
+        const m = msgs[i];
+        if (!m || typeof m !== 'object' || Number(m.user_type) === 1) continue;
+        const official = extractOfficialTurnExt(m);
+        if (!official.createTimeMs || official.createTimeMs < 1.6e12 || official.createTimeMs > nowMaxMs) {
+          continue;
+        }
+        const summary = extractMessageBlocksSummary(m);
+        const ansEst = estimateTokensFast(summary.answerText);
+        const thinkEst = estimateTokensFast(summary.thinkingText);
+        const genTokens = ansEst.tokens + thinkEst.tokens + summary.toolCount * 24;
+        const genChars = ansEst.chars + thinkEst.chars;
+        if (genTokens <= 0 && !official.officialQuota) continue;
+
+        convHasValidTurn = true;
+        totalAssistTurns += 1;
+
+        const dayKey = formatLocalDateKey(official.createTimeMs);
+        const hourKey = String(new Date(official.createTimeMs).getHours());
+        const modelName = official.officialModel || '豆包默认模型';
+        const qCost = official.officialQuota && !official.officialQuota.free ? Number(official.officialQuota.cost || 0) : 0;
+
+        const dEntry = daily[dayKey] || {
+          turns: 0,
+          tokens: 0,
+          chars: 0,
+          quotaCost: 0,
+          ttftSum: 0,
+          ttftCount: 0,
+          hourly: {},
+          hourlyTurns: {},
+          models: {},
+          isHistorical: true,
+        };
+        dEntry.turns += 1;
+        dEntry.tokens += Math.max(1, genTokens);
+        dEntry.chars += genChars;
+        dEntry.quotaCost = Number((dEntry.quotaCost + qCost).toFixed(2));
+        dEntry.hourly[hourKey] = (dEntry.hourly[hourKey] || 0) + Math.max(1, genTokens);
+        dEntry.hourlyTurns[hourKey] = (dEntry.hourlyTurns[hourKey] || 0) + 1;
+        if (official.officialTtftSec != null) {
+          dEntry.ttftSum += official.officialTtftSec;
+          dEntry.ttftCount += 1;
+        }
+
+        const mv = dEntry.models[modelName] || {
+          turns: 0,
+          tokens: 0,
+          chars: 0,
+          quotaCost: 0,
+          tpsSum: 0,
+          tpsCount: 0,
+          ttftSum: 0,
+          ttftCount: 0,
+        };
+        mv.turns += 1;
+        mv.tokens += Math.max(1, genTokens);
+        mv.chars += genChars;
+        mv.quotaCost = Number((mv.quotaCost + qCost).toFixed(2));
+        if (official.officialTtftSec != null) {
+          mv.ttftSum += official.officialTtftSec;
+          mv.ttftCount += 1;
+        }
+        dEntry.models[modelName] = mv;
+        daily[dayKey] = dEntry;
+      }
+
+      if (convHasValidTurn) {
+        convHashes.push(fnv1aHex(cid));
+      }
+    }
+
+    return convHashes.length > 0 ? { convHashes, totalAssistTurns, daily } : null;
   }
 
   function readModelStateFromReq(req) {
@@ -775,6 +1062,10 @@
         const req = await getWebpackRequire();
         const data = req ? readConversationFromStore(req) : null;
         emitEvent(RPC_RES_EVENT, { reqId, ok: true, data });
+      } else if (action === 'read-store-history') {
+        const req = await getWebpackRequire();
+        const data = req ? readStoreHistorySummary(req) : null;
+        emitEvent(RPC_RES_EVENT, { reqId, ok: true, data });
       } else {
         emitEvent(RPC_RES_EVENT, { reqId, ok: false, error: 'unsupported_action' });
       }
@@ -845,22 +1136,30 @@
     let currentEvent = '';
     let firstEmitted = false;
     let lastChunkKind = 'answer';
+    let lastToolEmitMs = 0;
     const snapshotLens = new Map();
+    const TOOL_BLOCK_TYPES = new Set([10019, 10024, 10025, 10006, 10068, 10083]);
 
     const extractBlocksDelta = (msgId, blocks, isAppendPatch) => {
       let answerDelta = '';
       let thinkingDelta = '';
-      if (!Array.isArray(blocks)) return { answerDelta, thinkingDelta };
+      let sawTool = false;
+      if (!Array.isArray(blocks)) return { answerDelta, thinkingDelta, sawTool };
       for (const block of blocks) {
         if (!block || typeof block !== 'object') continue;
         const bt = Number(block.block_type);
+        if (TOOL_BLOCK_TYPES.has(bt)) {
+          sawTool = true;
+          continue;
+        }
         const bid = String(block.block_id || bt || '0');
         const key = `${msgId}:${bid}`;
         let txt = '';
         let kind = '';
         if (bt === 10000) {
           txt = String(block.content?.text_block?.text || '');
-          kind = 'answer';
+          const inFold = Boolean(block.parent_id || block.control_info?.collapse_block_id);
+          kind = inFold ? 'thinking' : 'answer';
         } else if (bt === 10040) {
           txt = String(block.content?.thinking_block?.content || '');
           kind = 'thinking';
@@ -884,7 +1183,7 @@
           }
         }
       }
-      return { answerDelta, thinkingDelta };
+      return { answerDelta, thinkingDelta, sawTool };
     };
 
     const handleFrame = (eventName, payloadStr, now) => {
@@ -914,32 +1213,39 @@
 
       let answerDelta = '';
       let thinkingDelta = '';
+      let sawTool = false;
 
       if (parsed && typeof parsed === 'object') {
         if (eventName === 'STREAM_MSG_NOTIFY') {
           if (parsed.meta?.user_type === 1) return;
           const mid = String(parsed.meta?.message_id || 'm');
-          const d = extractBlocksDelta(mid, parsed.content?.content_block, false);
+          const blks = parsed.content?.content_blocks_v2 || parsed.content?.content_block;
+          const d = extractBlocksDelta(mid, blks, false);
           answerDelta += d.answerDelta;
           thinkingDelta += d.thinkingDelta;
+          if (d.sawTool) sawTool = true;
         } else if (eventName === 'FULL_MSG_NOTIFY') {
           if (parsed.message?.user_type === 1) return;
           const mid = String(parsed.message?.message_id || 'm');
-          const d = extractBlocksDelta(mid, parsed.message?.content_block, false);
+          const blks = parsed.message?.content_blocks_v2 || parsed.message?.content_block;
+          const d = extractBlocksDelta(mid, blks, false);
           answerDelta += d.answerDelta;
           thinkingDelta += d.thinkingDelta;
+          if (d.sawTool) sawTool = true;
         } else if (eventName === 'ASYNC_CHUNK_SNAPSHOT') {
           for (const snap of parsed.message_snapshots || []) {
             if (snap?.meta?.user_type === 1) continue;
             const mid = String(snap?.meta?.message_id || 'm');
-            const d = extractBlocksDelta(mid, snap?.content?.content_block, false);
+            const blks = snap?.content?.content_blocks_v2 || snap?.content?.content_block;
+            const d = extractBlocksDelta(mid, blks, false);
             answerDelta += d.answerDelta;
             thinkingDelta += d.thinkingDelta;
+            if (d.sawTool) sawTool = true;
           }
         } else if (eventName === 'STREAM_CHUNK') {
           const mid = String(parsed.message_id || 'm');
           for (const op of parsed.patch_op || []) {
-            const blocks = op?.patch_value?.content_block;
+            const blocks = op?.patch_value?.content_blocks_v2 || op?.patch_value?.content_block;
             if (!Array.isArray(blocks)) continue;
             const isAppend = Number(op.patch_type) === 1;
             for (const b of blocks) {
@@ -947,6 +1253,7 @@
               const d = extractBlocksDelta(mid, [b], blockAppend);
               answerDelta += d.answerDelta;
               thinkingDelta += d.thinkingDelta;
+              if (d.sawTool) sawTool = true;
             }
           }
         } else if (eventName === 'CHUNK_DELTA') {
@@ -973,6 +1280,10 @@
       }
       if (answerDelta.length > 0) {
         emitSse({ type: 'delta', streamId, ts: now, text: answerDelta, kind: 'answer' });
+      }
+      if (sawTool && answerDelta.length === 0 && thinkingDelta.length === 0 && now - lastToolEmitMs >= 250) {
+        lastToolEmitMs = now;
+        emitSse({ type: 'tool-activity', streamId, ts: now, reqStart });
       }
     };
 

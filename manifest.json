@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "豆包额度与上下文看板 (Doubao Context Viewer)",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "homepage_url": "https://github.com/z1251175960-cyber/doubao-context-viewer",
   "description": "参考 Magpie 与 antigravity-context-viewer 设计的豆包 (doubao.com 及桌面端) 额度、200 格上下文构成、实时首字读秒、流式速率、对话导出与 GitHub 在线更新看板。",
   "permissions": [
