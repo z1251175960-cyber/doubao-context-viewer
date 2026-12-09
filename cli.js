@@ -9,6 +9,7 @@ const { spawn, spawnSync } = require('node:child_process');
 
 const ROOT_DIR = __dirname;
 const PID_FILE = path.join(ROOT_DIR, '.watch.pid');
+const SYNC_STATE_FILE = path.join(ROOT_DIR, '.sync-state.json');
 const DEFAULT_PORT = 9229;
 const POLL_INTERVAL_MS = 2500;
 const CONTROL_PORT_START = 19230;
@@ -770,6 +771,156 @@ async function injectAllTargetsOnce(port, bringToFront = false, daemonInfo = nul
   return injectedCount;
 }
 
+function makeEmptyLedger() {
+  return {
+    daily: {},
+    models: {},
+    recent: [],
+    totalTurns: 0,
+    totalTokens: 0,
+    totalChars: 0,
+    tpsSum: 0,
+    tpsCount: 0,
+    peakTps: 0,
+    ttftSum: 0,
+    ttftCount: 0,
+  };
+}
+
+function readSyncState() {
+  const def = { settings: null, settingsUpdatedAt: 0, ledger: makeEmptyLedger(), ledgerClearedAt: 0 };
+  try {
+    if (!fs.existsSync(SYNC_STATE_FILE)) return def;
+    const raw = JSON.parse(fs.readFileSync(SYNC_STATE_FILE, 'utf8'));
+    if (raw && typeof raw === 'object') {
+      return {
+        settings: raw.settings && typeof raw.settings === 'object' ? raw.settings : null,
+        settingsUpdatedAt: Number(raw.settingsUpdatedAt || 0),
+        ledger: raw.ledger && typeof raw.ledger === 'object' ? { ...makeEmptyLedger(), ...raw.ledger } : makeEmptyLedger(),
+        ledgerClearedAt: Number(raw.ledgerClearedAt || 0),
+      };
+    }
+  } catch {}
+  return def;
+}
+
+function writeSyncState(state) {
+  try {
+    const tmp = `${SYNC_STATE_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(state), 'utf8');
+    fs.renameSync(tmp, SYNC_STATE_FILE);
+  } catch {}
+}
+
+function mergeSyncState(current, incoming) {
+  const next = {
+    settings: current.settings ? { ...current.settings } : null,
+    settingsUpdatedAt: Number(current.settingsUpdatedAt || 0),
+    ledger: current.ledger ? { ...makeEmptyLedger(), ...current.ledger, daily: { ...(current.ledger.daily || {}) } } : makeEmptyLedger(),
+    ledgerClearedAt: Number(current.ledgerClearedAt || 0),
+  };
+
+  if (incoming && typeof incoming === 'object') {
+    if (incoming.clearLedger === true) {
+      next.ledger = makeEmptyLedger();
+      next.ledgerClearedAt = Date.now();
+    } else if (
+      incoming.ledger &&
+      typeof incoming.ledger === 'object' &&
+      (!next.ledgerClearedAt || Number(incoming.ledgerUpdatedAt || Date.now()) >= next.ledgerClearedAt)
+    ) {
+      const incDaily = incoming.ledger.daily || {};
+      const mergedDaily = { ...(next.ledger.daily || {}) };
+      for (const [dk, st] of Object.entries(incDaily)) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dk) || !st || typeof st !== 'object') continue;
+        const cur = mergedDaily[dk];
+        const incTok = Number(st.tokens || 0);
+        const curTok = Number(cur?.tokens || 0);
+        const incTr = Number(st.turns || 0);
+        const curTr = Number(cur?.turns || 0);
+        if (!cur || incTok > curTok || (incTok === curTok && incTr > curTr)) {
+          mergedDaily[dk] = st;
+        }
+      }
+
+      // Recompute aggregate totals & models from mergedDaily
+      let totalTurns = 0;
+      let totalTokens = 0;
+      let totalChars = 0;
+      let tpsSum = 0;
+      let tpsCount = 0;
+      let peakTps = 0;
+      let ttftSum = 0;
+      let ttftCount = 0;
+      const mergedModels = {};
+      for (const st of Object.values(mergedDaily)) {
+        totalTurns += Number(st.turns || 0);
+        totalTokens += Number(st.tokens || 0);
+        totalChars += Number(st.chars || 0);
+        tpsSum += Number(st.tpsSum || 0);
+        tpsCount += Number(st.tpsCount || 0);
+        peakTps = Math.max(peakTps, Number(st.peakTps || 0));
+        ttftSum += Number(st.ttftSum || 0);
+        ttftCount += Number(st.ttftCount || 0);
+        if (st.models && typeof st.models === 'object') {
+          for (const [mn, mv] of Object.entries(st.models)) {
+            const acc = mergedModels[mn] || {
+              turns: 0,
+              tokens: 0,
+              chars: 0,
+              tpsSum: 0,
+              tpsCount: 0,
+              ttftSum: 0,
+              ttftCount: 0,
+            };
+            acc.turns += Number(mv.turns || 0);
+            acc.tokens += Number(mv.tokens || 0);
+            acc.chars += Number(mv.chars || 0);
+            acc.tpsSum += Number(mv.tpsSum || 0);
+            acc.tpsCount += Number(mv.tpsCount || 0);
+            acc.ttftSum += Number(mv.ttftSum || 0);
+            acc.ttftCount += Number(mv.ttftCount || 0);
+            mergedModels[mn] = acc;
+          }
+        }
+      }
+
+      // Merge recent turns deduplicated by ts
+      const recentMap = new Map();
+      for (const r of [...(next.ledger.recent || []), ...(incoming.ledger.recent || [])]) {
+        if (r && Number.isFinite(Number(r.ts))) recentMap.set(Number(r.ts), r);
+      }
+      const mergedRecent = Array.from(recentMap.values())
+        .sort((a, b) => Number(b.ts) - Number(a.ts))
+        .slice(0, 60);
+
+      next.ledger = {
+        daily: mergedDaily,
+        models: mergedModels,
+        recent: mergedRecent,
+        totalTurns,
+        totalTokens,
+        totalChars,
+        tpsSum,
+        tpsCount,
+        peakTps,
+        ttftSum,
+        ttftCount,
+      };
+    }
+
+    if (incoming.settings && typeof incoming.settings === 'object') {
+      const incTs = Number(incoming.settingsUpdatedAt || 0);
+      if (!next.settings || incTs >= next.settingsUpdatedAt) {
+        next.settings = { ...incoming.settings };
+        next.settingsUpdatedAt = incTs || Date.now();
+      }
+    }
+  }
+
+  return next;
+}
+
 function readJsonBody(req, maxBytes = 8192) {
   return new Promise((resolve) => {
     let body = '';
@@ -839,6 +990,21 @@ async function startControlServer(cdpPort) {
         const result = await performSelfUpdate(cdpPort, daemonInfo, true);
         res.writeHead(result.ok ? 200 : 500, headers);
         res.end(JSON.stringify(result));
+        return;
+      }
+      if (req.method === 'GET' && urlPath === '/api/sync-state') {
+        const st = readSyncState();
+        res.writeHead(200, headers);
+        res.end(JSON.stringify({ ok: true, ...st }));
+        return;
+      }
+      if (req.method === 'POST' && urlPath === '/api/sync-state') {
+        const body = await readJsonBody(req, 262144);
+        const cur = readSyncState();
+        const merged = mergeSyncState(cur, body);
+        writeSyncState(merged);
+        res.writeHead(200, headers);
+        res.end(JSON.stringify({ ok: true, ...merged }));
         return;
       }
       if (req.method === 'POST' && urlPath === '/api/open-url') {

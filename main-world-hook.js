@@ -1,5 +1,5 @@
 (() => {
-  const HOOK_VERSION = 4;
+  const HOOK_VERSION = 5;
   if (window.__DBCV_MAIN_HOOK_VER__ === HOOK_VERSION) return;
   window.__DBCV_MAIN_HOOK_VER__ = HOOK_VERSION;
   window.__DBCV_MAIN_HOOKED__ = true;
@@ -393,7 +393,37 @@
     return null;
   }
 
-  function readModelStateFromReq(req) {
+  function estimateTokensFast(text) {
+    const str = String(text || '');
+    if (!str) return { chars: 0, tokens: 0 };
+    const cjkMatches = str.match(/[\u3400-\u9FFF\uF900-\uFAFF]/g);
+    const cjkCount = cjkMatches ? cjkMatches.length : 0;
+    const withoutCjk = str.replace(/[\u3400-\u9FFF\uF900-\uFAFF]/g, ' ');
+    const wordMatches = withoutCjk.match(/[A-Za-z0-9_]+/g) || [];
+    let wordTokens = 0;
+    let wordChars = 0;
+    for (let i = 0; i < wordMatches.length; i++) {
+      const len = wordMatches[i].length;
+      wordChars += len;
+      wordTokens += Math.max(1, Math.ceil(len / 4));
+    }
+    const nonSpaceChars = withoutCjk.replace(/\s+/g, '').length;
+    const symbolCount = Math.max(0, nonSpaceChars - wordChars);
+    const spaceCount = Math.max(0, withoutCjk.length - nonSpaceChars);
+    const tokens = Math.max(
+      1,
+      Math.ceil(cjkCount * 0.68) +
+        wordTokens +
+        Math.ceil(symbolCount * 0.35) +
+        Math.floor(spaceCount * 0.08)
+    );
+    return { chars: str.length, tokens };
+  }
+
+  function getIocStoreGetter(req) {
+    if (typeof window.__DBCV_IOC_GET_STORE__ === 'function') {
+      return window.__DBCV_IOC_GET_STORE__;
+    }
     if (!req?.m) return null;
     const matches = Object.entries(req.m).filter(([, f]) => {
       try {
@@ -413,6 +443,182 @@
         return false;
       }
     });
+    if (getStoreFn) window.__DBCV_IOC_GET_STORE__ = getStoreFn;
+    return getStoreFn || null;
+  }
+
+  function getUseMessageStore(req) {
+    if (typeof window.__DBCV_MSG_STORE__?.getState === 'function') {
+      return window.__DBCV_MSG_STORE__;
+    }
+    if (!req?.m) return null;
+    for (const [mid, f] of Object.entries(req.m)) {
+      try {
+        const s = f.toString();
+        if (s.includes('useMessageStore') && s.includes('createStore')) {
+          const mod = req(mid);
+          for (const val of Object.values(mod)) {
+            if (typeof val?.getState === 'function' && val.getState()?.messageMap) {
+              window.__DBCV_MSG_STORE__ = val;
+              return val;
+            }
+          }
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  function readConversationFromStore(req) {
+    const msgStore = getUseMessageStore(req);
+    if (!msgStore?.getState) return null;
+    const st = msgStore.getState();
+    if (!st || typeof st !== 'object') return null;
+
+    const getStoreFn = getIocStoreGetter(req);
+    let coreSt = null;
+    try {
+      coreSt = getStoreFn?.('chatViewCoreStore')?.getState?.() || null;
+    } catch {}
+
+    const routeCid = (String(location.pathname || '').match(/\/chat\/([^/?#]+)/) || [])[1] || '';
+    const hasDataFor = (id) =>
+      Boolean(
+        id &&
+          ((st.messageMap?.[id] && Object.keys(st.messageMap[id]).length > 0) ||
+            (st.localMessageMap?.[id] && Object.keys(st.localMessageMap[id]).length > 0))
+      );
+
+    let cid = '';
+    if (hasDataFor(routeCid)) cid = routeCid;
+    else if (hasDataFor(coreSt?.currentLocalConversationId)) cid = coreSt.currentLocalConversationId;
+    else if (hasDataFor(coreSt?.currentChatViewConfig?.chatId)) cid = coreSt.currentChatViewConfig.chatId;
+    else if (routeCid) cid = routeCid;
+    if (!cid) return null;
+
+    const mergedMap = {
+      ...(st.localMessageMap?.[cid] || {}),
+      ...(st.messageMap?.[cid] || {}),
+    };
+    const msgs = Object.values(mergedMap).sort(
+      (a, b) =>
+        Number(a?.index || 0) - Number(b?.index || 0) ||
+        Number(a?.create_time || 0) - Number(b?.create_time || 0)
+    );
+    if (!msgs.length) return null;
+
+    const turns = [];
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (!m || typeof m !== 'object') continue;
+      const role = Number(m.user_type) === 1 ? 'user' : 'assistant';
+
+      let blocks = [];
+      if (Array.isArray(m.content_blocks_v2) && m.content_blocks_v2.length) {
+        blocks = m.content_blocks_v2;
+      } else if (Array.isArray(m.content_block) && m.content_block.length) {
+        blocks = m.content_block;
+      } else if (typeof m.content === 'string' && m.content.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(m.content);
+          if (Array.isArray(parsed?.content_block)) blocks = parsed.content_block;
+        } catch {}
+      } else if (m.content && typeof m.content === 'object' && Array.isArray(m.content.content_block)) {
+        blocks = m.content.content_block;
+      }
+
+      const answerParts = [];
+      const thinkingParts = [];
+      let toolChars = 0;
+      let toolTokens = 0;
+      let toolCount = 0;
+
+      const addToolText = (str) => {
+        if (!str) return;
+        const s = String(str);
+        if (!s) return;
+        const est = estimateTokensFast(s);
+        toolChars += est.chars;
+        toolTokens += est.tokens;
+      };
+
+      for (let j = 0; j < blocks.length; j++) {
+        const b = blocks[j];
+        if (!b || typeof b !== 'object') continue;
+        const bt = Number(b.block_type);
+        const inFold = Boolean(b.parent_id || b.control_info?.collapse_block_id);
+
+        if (bt === 10000) {
+          const txt = String(b.content?.text_block?.text || '').trim();
+          if (!txt) continue;
+          if (role === 'user' || !inFold) answerParts.push(txt);
+          else thinkingParts.push(txt);
+        } else if (bt === 10040) {
+          const txt = String(b.content?.thinking_block?.content || '').trim();
+          if (txt) thinkingParts.push(txt);
+        } else if (bt === 10019) {
+          toolCount += 1;
+          const fo = b.content?.file_operation_block || {};
+          const opStr = String(fo.display_content?.operation || '');
+          const resStr = String(fo.display_content?.result || '');
+          const contentStr = String(fo.content || '');
+          addToolText(fo.path);
+          addToolText(fo.header?.summary);
+          addToolText(opStr);
+          addToolText(resStr);
+          if (contentStr && contentStr !== resStr) addToolText(contentStr);
+        } else if (bt === 10024) {
+          toolCount += 1;
+          const gt = b.content?.generic_tool_block || {};
+          addToolText(gt.tool_name);
+          addToolText(gt.title);
+          addToolText(gt.summary);
+          addToolText(gt.input);
+          addToolText(gt.output);
+        } else if (bt === 10006) {
+          toolCount += 1;
+          const lr = b.content?.link_reader_block || {};
+          addToolText(lr.url);
+          addToolText(lr.summary);
+          addToolText(lr.description);
+        } else if (bt === 10068) {
+          toolCount += 1;
+          const gui = b.content?.gui_tool_block || {};
+          addToolText(gui.tool_name);
+          addToolText(gui.header?.summary);
+          toolTokens += 85;
+        } else if (bt === 10084) {
+          const mediaArr = b.content?.rich_media_layout_block?.media;
+          const cnt = Array.isArray(mediaArr) ? Math.max(1, mediaArr.length) : 1;
+          toolTokens += cnt * 120;
+        }
+      }
+
+      if (!blocks.length && typeof m.content === 'string') {
+        const trimmed = m.content.trim();
+        if (trimmed && !trimmed.startsWith('{')) answerParts.push(trimmed);
+      }
+
+      const answerText = answerParts.join('\n\n').trim();
+      const thinkingText = thinkingParts.join('\n\n').trim();
+      if (!answerText && !thinkingText && toolTokens <= 0) continue;
+
+      turns.push({
+        role,
+        domId: String(m.message_id || m.local_message_id || '').slice(0, 48),
+        text: answerText,
+        thinkingText,
+        toolChars,
+        toolTokens,
+        toolCount,
+      });
+    }
+
+    return turns.length > 0 ? { route: `${location.pathname}${location.search}`, turns } : null;
+  }
+
+  function readModelStateFromReq(req) {
+    const getStoreFn = getIocStoreGetter(req);
     if (!getStoreFn) return null;
     const cis = getStoreFn('chatInputStore')?.getState?.();
     if (!cis || typeof cis !== 'object') return null;
@@ -513,7 +719,7 @@
   }
 
   async function readRuntime(opts = {}) {
-    const out = { activeModel: null, catalog: null, quota: null, runtimeAvailable: false };
+    const out = { activeModel: null, catalog: null, quota: null, conversation: null, runtimeAvailable: false };
     const req = await getWebpackRequire();
     if (req) {
       out.runtimeAvailable = true;
@@ -524,6 +730,12 @@
           out.catalog = modelInfo.catalog;
         }
       } catch {}
+
+      if (opts.includeConversation) {
+        try {
+          out.conversation = readConversationFromStore(req);
+        } catch {}
+      }
 
       if (opts.includeQuota) {
         try {
@@ -558,6 +770,10 @@
     try {
       if (action === 'read-runtime') {
         const data = await readRuntime(params || {});
+        emitEvent(RPC_RES_EVENT, { reqId, ok: true, data });
+      } else if (action === 'read-conversation') {
+        const req = await getWebpackRequire();
+        const data = req ? readConversationFromStore(req) : null;
         emitEvent(RPC_RES_EVENT, { reqId, ok: true, data });
       } else {
         emitEvent(RPC_RES_EVENT, { reqId, ok: false, error: 'unsupported_action' });

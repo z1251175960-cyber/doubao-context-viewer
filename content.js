@@ -1,5 +1,5 @@
 ((rootGlobal) => {
-  const VERSION = '1.7.0';
+  const VERSION = '1.8.0';
   const GITHUB_REPO = 'z1251175960-cyber/doubao-context-viewer';
   const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO}`;
   const GITHUB_API_LATEST = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
@@ -21,6 +21,7 @@
     exportAssistantLabel: '豆包',
     exportFontPt: 11,
     exportBrandHeader: true,
+    exportIncludeThinking: false,
   };
 
   const GITHUB_MARK_SVG =
@@ -691,10 +692,20 @@
     lines.push('---');
     lines.push('');
 
+    const includeThinking = meta.includeThinking === true;
     turns.forEach((turn, idx) => {
       const roleTitle = turn.role === 'user' ? userLabel : assistantLabel;
       lines.push(`### ${idx + 1}. ${roleTitle}`);
       lines.push('');
+      if (includeThinking && (turn.thinkingText || turn.toolCount > 0)) {
+        const stepNote = turn.toolCount > 0 ? ` (${turn.toolCount} 步工具/文件上下文)` : '';
+        lines.push(`<details><summary>深度思考与工具执行${stepNote}</summary>`);
+        lines.push('');
+        lines.push(String(turn.thinkingText || '（本轮包含折叠工具/文件上下文调用）').trim());
+        lines.push('');
+        lines.push('</details>');
+        lines.push('');
+      }
       lines.push(String(turn.text || '').trim());
       lines.push('');
     });
@@ -713,18 +724,28 @@
     const exportedAt = meta.exportedAt || new Date().toLocaleString('zh-CN');
     const fontPt = Number(meta.fontPt || 11);
     const includeBrand = meta.brandHeader !== false;
+    const includeThinking = meta.includeThinking === true;
 
     const turnsHtml = turns
       .map((turn, idx) => {
         const isUser = turn.role === 'user';
         const roleName = isUser ? userLabel : assistantLabel;
         const body = escapeHtml(String(turn.text || '').trim()).replace(/\n/g, '<br/>');
+        let thinkBlockHtml = '';
+        if (includeThinking && (turn.thinkingText || turn.toolCount > 0)) {
+          const stepNote = turn.toolCount > 0 ? ` (${turn.toolCount} 步工具/文件上下文)` : '';
+          const thinkBody = escapeHtml(
+            String(turn.thinkingText || '（本轮包含折叠工具/文件上下文调用）').trim()
+          ).replace(/\n/g, '<br/>');
+          thinkBlockHtml = `<details class="think-box"><summary>深度思考与工具执行${escapeHtml(stepNote)}</summary><div class="think-body">${thinkBody}</div></details>`;
+        }
         return `
         <article class="turn ${isUser ? 'user' : 'assistant'}">
           <div class="turn-head">
             <span class="badge">${idx + 1}. ${escapeHtml(roleName)}</span>
             <span class="meta">${turn.chars || String(turn.text || '').length} 字 · ~${formatCompact(turn.tokens || estimateTokens(turn.text).tokens)} tok</span>
           </div>
+          ${thinkBlockHtml}
           <div class="turn-body">${body}</div>
         </article>`;
       })
@@ -786,6 +807,9 @@
     .badge { font-weight: 600; color: #1c1c21; }
     .meta { color: #85858d; font-size: 8.5pt; font-variant-numeric: tabular-nums; }
     .turn-body { white-space: normal; word-break: break-word; }
+    .think-box { margin: 0 0 8px 0; padding: 7px 10px; border-radius: 7px; background: #f3f3f8; border: 1px solid #e3e3ec; font-size: 9pt; color: #4b4b55; }
+    .think-box summary { cursor: pointer; font-weight: 600; color: #4f46e5; }
+    .think-body { margin-top: 6px; white-space: normal; word-break: break-word; }
     .footer {
       margin-top: 28px;
       padding-top: 12px;
@@ -1144,14 +1168,19 @@
     turns: [],
     totalChars: 0,
     totalTokens: 0,
+    totalToolCount: 0,
     parts: { user: 0, assistant: 0, thinking: 0, media: 0 },
     cumulativeSeries: [],
   };
+  let domConversationSnapshot = conversationSnapshot;
   let routeSettledAt = performance.now() + 3200;
   let consecutiveIdleGrowth = 0;
   let tornDown = false;
+  let settingsUpdatedAt = 0;
+  let lastDaemonSyncMs = 0;
+  let daemonSyncInFlight = false;
 
-  // Magpie runtime metadata (read-only from main-world-hook.js v4)
+  // Magpie runtime metadata (read-only from main-world-hook.js v5)
   let runtimeState = {
     activeModel: null,
     catalog: null,
@@ -1161,6 +1190,8 @@
     quotaLoading: false,
     quotaSupported: null,
     runtimeAvailable: false,
+    storeActive: false,
+    storeRoute: '',
   };
 
   // 4-phase state machine: 'idle' | 'waiting' | 'streaming' | 'settled'
@@ -1355,7 +1386,8 @@
     if (needsSave) saveSettings();
   }
 
-  function saveSettings() {
+  function saveSettings(skipDaemonSync = false) {
+    settingsUpdatedAt = Date.now();
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
     } catch {}
@@ -1364,9 +1396,10 @@
         chrome.storage.local.set({ [SETTINGS_KEY]: settings });
       } catch {}
     }
+    if (!skipDaemonSync) syncStateWithDaemon({ pushSettings: true });
   }
 
-  function saveLedger() {
+  function saveLedger(skipDaemonSync = false) {
     try {
       localStorage.setItem(LEDGER_KEY, JSON.stringify(ledger));
     } catch {}
@@ -1375,6 +1408,164 @@
         chrome.storage.local.set({ [LEDGER_KEY]: ledger });
       } catch {}
     }
+    if (!skipDaemonSync) syncStateWithDaemon({ pushSettings: false });
+  }
+
+  async function syncStateWithDaemon({ pushSettings = false, clearLedger = false } = {}) {
+    if (tornDown) return;
+    const daemon = getDaemonInfo();
+    if (!daemon) return;
+    if (!pushSettings && !clearLedger && daemonSyncInFlight) return;
+    if (!pushSettings && !clearLedger && Date.now() - lastDaemonSyncMs < 1500) return;
+    daemonSyncInFlight = true;
+    try {
+      const hasLocalSettings = Boolean(localStorage.getItem(SETTINGS_KEY));
+      const payload = {
+        clearLedger: Boolean(clearLedger),
+        ledger: clearLedger ? undefined : ledger,
+        ledgerUpdatedAt: Date.now(),
+        settings: pushSettings || hasLocalSettings ? settings : undefined,
+        settingsUpdatedAt: pushSettings ? settingsUpdatedAt || Date.now() : hasLocalSettings ? settingsUpdatedAt || 1 : 0,
+      };
+      const res = await fetch(`${daemon.url}/api/sync-state`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-DBCV-Token': daemon.token },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data?.ok) return;
+      lastDaemonSyncMs = Date.now();
+
+      let changed = false;
+      if (data.ledger && typeof data.ledger === 'object') {
+        const prevSig = `${ledger.totalTurns}:${ledger.totalTokens}:${(ledger.recent || []).length}`;
+        const nextSig = `${data.ledger.totalTurns || 0}:${data.ledger.totalTokens || 0}:${(data.ledger.recent || []).length}`;
+        if (clearLedger || Number(data.ledger.totalTokens || 0) > Number(ledger.totalTokens || 0) || Number(data.ledger.totalTurns || 0) > Number(ledger.totalTurns || 0) || (data.ledger.recent || []).length > (ledger.recent || []).length) {
+          ledger = {
+            daily: {},
+            models: {},
+            recent: [],
+            totalTurns: 0,
+            totalTokens: 0,
+            totalChars: 0,
+            tpsSum: 0,
+            tpsCount: 0,
+            peakTps: 0,
+            ttftSum: 0,
+            ttftCount: 0,
+            ...data.ledger,
+          };
+          if (!Array.isArray(ledger.recent)) ledger.recent = [];
+          saveLedger(true);
+          if (prevSig !== nextSig) changed = true;
+        }
+      }
+
+      if (!pushSettings && data.settings && typeof data.settings === 'object') {
+        const remoteTs = Number(data.settingsUpdatedAt || 0);
+        if (!hasLocalSettings || remoteTs > settingsUpdatedAt) {
+          const norm = normalizeLoadedSettings(data.settings);
+          settings = norm.settings;
+          settingsUpdatedAt = remoteTs || Date.now();
+          themeDetectCache.at = 0;
+          saveSettings(true);
+          changed = true;
+        }
+      }
+
+      if (changed && !tornDown) {
+        renderAll();
+      }
+    } catch {
+    } finally {
+      daemonSyncInFlight = false;
+    }
+  }
+
+  function buildSnapshotFromStoreTurns(rawTurns) {
+    if (!Array.isArray(rawTurns) || !rawTurns.length) return null;
+    const turns = [];
+    let totalChars = 0;
+    let totalTokens = 0;
+    let totalToolCount = 0;
+    const parts = { user: 0, assistant: 0, thinking: 0, media: 0 };
+    const cumulativeSeries = [];
+
+    for (let i = 0; i < rawTurns.length; i++) {
+      const rt = rawTurns[i];
+      if (!rt || typeof rt !== 'object') continue;
+      const role = rt.role === 'user' ? 'user' : 'assistant';
+      const answerText = String(rt.text || '');
+      const thinkingText = String(rt.thinkingText || '');
+      const ansEst = estimateTokens(answerText);
+      const thinkEst = estimateTokens(thinkingText);
+      const toolChars = Math.max(0, Number(rt.toolChars || 0));
+      const toolTokens = Math.max(0, Number(rt.toolTokens || 0));
+      const toolCount = Math.max(0, Number(rt.toolCount || 0));
+
+      let codeTokens = 0;
+      if (role === 'assistant' && answerText.includes('```')) {
+        const blocks = answerText.match(/```[\s\S]*?```/g) || [];
+        for (const cb of blocks) codeTokens += estimateTokens(cb).tokens;
+        codeTokens = Math.min(ansEst.tokens, codeTokens);
+      }
+
+      const userTokens = role === 'user' ? ansEst.tokens : 0;
+      const assistantTokens = role === 'assistant' ? Math.max(0, ansEst.tokens - codeTokens) : 0;
+      const thinkingTokens = thinkEst.tokens;
+      const mediaTokens = toolTokens + (role === 'assistant' ? codeTokens : 0);
+      const turnTokens = userTokens + assistantTokens + thinkingTokens + mediaTokens;
+      const turnChars = ansEst.chars + thinkEst.chars + toolChars;
+      if (turnTokens <= 0 && turnChars <= 0) continue;
+
+      let dominantPart = role === 'user' ? 'user' : 'assistant';
+      if (role === 'assistant') {
+        if (mediaTokens >= assistantTokens && mediaTokens >= thinkingTokens && mediaTokens > 0) {
+          dominantPart = 'media';
+        } else if (thinkingTokens > assistantTokens && thinkingTokens > mediaTokens) {
+          dominantPart = 'thinking';
+        }
+      }
+
+      let domEl = null;
+      const domId = String(rt.domId || '');
+      if (domId) {
+        try {
+          const escId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(domId) : domId.replace(/"/g, '');
+          domEl = document.querySelector(`[data-message-id="${escId}"]`);
+        } catch {}
+      }
+
+      turns.push({
+        role,
+        domId,
+        text: answerText || (toolCount > 0 ? `（执行了 ${toolCount} 步工具/文件上下文）` : thinkingText.slice(0, 180)),
+        thinkingText,
+        toolCount,
+        toolChars,
+        toolTokens,
+        chars: turnChars,
+        tokens: turnTokens,
+        el: domEl,
+        userTokens,
+        assistantTokens,
+        thinkingTokens,
+        mediaTokens,
+        dominantPart,
+      });
+
+      totalChars += turnChars;
+      totalTokens += turnTokens;
+      totalToolCount += toolCount;
+      parts.user += userTokens;
+      parts.assistant += assistantTokens;
+      parts.thinking += thinkingTokens;
+      parts.media += mediaTokens;
+      cumulativeSeries.push({ idx: turns.length - 1, role, tokens: totalTokens });
+    }
+
+    return turns.length > 0 ? { turns, totalChars, totalTokens, totalToolCount, parts, cumulativeSeries } : null;
   }
 
   // --- Main-world Runtime RPC (Read-only) ---
@@ -1413,7 +1604,7 @@
     return true;
   }
 
-  async function syncRuntimeMeta({ includeQuota = false, force = false } = {}) {
+  async function syncRuntimeMeta({ includeQuota = false, includeConversation = true, force = false } = {}) {
     if (tornDown) return;
     if (includeQuota) {
       if (runtimeState.quotaLoading) return;
@@ -1425,7 +1616,11 @@
     }
 
     try {
-      const res = await callMainRpc('read-runtime', { includeQuota }, includeQuota ? 6500 : 2200);
+      const res = await callMainRpc(
+        'read-runtime',
+        { includeQuota, includeConversation },
+        includeQuota ? 6500 : 2200
+      );
       if (tornDown) return;
       if (res?.ok && res.data) {
         runtimeState.runtimeAvailable = Boolean(res.data.runtimeAvailable);
@@ -1438,6 +1633,24 @@
           const nextKey = `${res.data.activeModel.modeId}/${res.data.activeModel.key}/${res.data.activeModel.effortName}/${res.data.activeModel.windowSize}`;
           runtimeState.activeModel = res.data.activeModel;
           if (prevKey !== nextKey) changed = true;
+        }
+        if (includeConversation) {
+          const conv = res.data.conversation;
+          const curRouteNow = `${location.pathname}${location.search}`;
+          if (conv && conv.route === curRouteNow && Array.isArray(conv.turns) && conv.turns.length > 0) {
+            const snap = buildSnapshotFromStoreTurns(conv.turns);
+            if (snap) {
+              const prevSig = `${conversationSnapshot.turns.length}:${conversationSnapshot.totalTokens}:${conversationSnapshot.totalToolCount || 0}:${runtimeState.storeActive}`;
+              conversationSnapshot = snap;
+              runtimeState.storeActive = true;
+              runtimeState.storeRoute = curRouteNow;
+              const nextSig = `${snap.turns.length}:${snap.totalTokens}:${snap.totalToolCount || 0}:true`;
+              if (prevSig !== nextSig) changed = true;
+            }
+          } else if (runtimeState.storeRoute !== curRouteNow) {
+            runtimeState.storeActive = false;
+            runtimeState.storeRoute = '';
+          }
         }
         if (includeQuota) {
           if (res.data.quota && applyQuotaData(res.data.quota)) {
@@ -2010,7 +2223,8 @@
     }
     if (speedState.chunkCount >= 1) {
       const gap = Math.max(0, nowMs - speedState.lastDeltaMs);
-      speedState.activeStreamMs += Math.min(gap, 1500);
+      // Gaps > 700ms indicate tool calls or thinking pauses, not active token generation
+      speedState.activeStreamMs += gap > 700 ? 120 : gap;
     }
     speedState.chunkCount += 1;
     speedState.isPausedForTool = false;
@@ -2057,7 +2271,7 @@
     speedState.sawBreakBtn = false;
     speedState.isPausedForTool = false;
 
-    const lastAssist = getLastAssistantSnapshot(conversationSnapshot);
+    const lastAssist = getLastAssistantSnapshot(domConversationSnapshot);
     const finalChars = Math.max(speedState.streamChars, lastAssist.lastChars);
     const finalTokens = Math.max(speedState.streamTokens, lastAssist.lastTokens);
     const rawElapsedMs =
@@ -2097,8 +2311,8 @@
       if (postTurnQuotaTimer) clearTimeout(postTurnQuotaTimer);
       postTurnQuotaTimer = setTimeout(() => {
         postTurnQuotaTimer = null;
-        if (!tornDown) syncRuntimeMeta({ includeQuota: true, force: true });
-      }, 1500);
+        if (!tornDown) syncRuntimeMeta({ includeQuota: true, includeConversation: true, force: true });
+      }, 1200);
     }
 
     scheduleAutoHideIfNeeded();
@@ -2161,18 +2375,21 @@
   function refreshConversationAndCheckGrowth() {
     if (tornDown) return;
     const nextRoute = `${location.pathname}${location.search}`;
-    const prevSnapshot = conversationSnapshot;
-    const prevLast = getLastAssistantSnapshot(prevSnapshot);
+    const prevDomSnapshot = domConversationSnapshot;
+    const prevLast = getLastAssistantSnapshot(prevDomSnapshot);
 
     if (nextRoute !== currentRoute) {
       currentRoute = nextRoute;
-      conversationSnapshot = extractConversation();
-      const currLast = getLastAssistantSnapshot(conversationSnapshot);
+      runtimeState.storeActive = false;
+      runtimeState.storeRoute = '';
+      domConversationSnapshot = extractConversation();
+      conversationSnapshot = domConversationSnapshot;
+      const currLast = getLastAssistantSnapshot(domConversationSnapshot);
       const genDom = isDoubaoGeneratingDom();
       const recentWait =
         (speedState.phase === 'waiting' || speedState.phase === 'streaming') &&
         performance.now() - (speedState.waitStartMs || speedState.streamStartMs) < 10000 &&
-        conversationSnapshot.turns.length <= 3;
+        domConversationSnapshot.turns.length <= 3;
 
       if (genDom || recentWait) {
         speedState.sawBreakBtn = genDom;
@@ -2185,22 +2402,27 @@
             speedState.baselineAssistantChars = 0;
           }
           recordStreamDelta(
-            sampleAssistantTailText(conversationSnapshot, currLast.lastChars),
+            sampleAssistantTailText(domConversationSnapshot, currLast.lastChars),
             performance.now()
           );
         }
         renderAll();
+        syncRuntimeMeta({ includeQuota: false, includeConversation: true });
         return;
       }
 
       routeSettledAt = performance.now() + 1500;
       enterIdleState();
       renderAll();
+      syncRuntimeMeta({ includeQuota: false, includeConversation: true });
       return;
     }
 
-    conversationSnapshot = extractConversation();
-    const currLast = getLastAssistantSnapshot(conversationSnapshot);
+    domConversationSnapshot = extractConversation();
+    if (!runtimeState.storeActive || runtimeState.storeRoute !== nextRoute) {
+      conversationSnapshot = domConversationSnapshot;
+    }
+    const currLast = getLastAssistantSnapshot(domConversationSnapshot);
 
     if (!speedState.sseActive) {
       const genDom = isDoubaoGeneratingDom();
@@ -2212,10 +2434,10 @@
       if (speedState.phase === 'idle' || speedState.phase === 'settled') {
         if (genDom) {
           consecutiveIdleGrowth = 0;
-          enterWaitingState(performance.now(), prevSnapshot);
+          enterWaitingState(performance.now(), prevDomSnapshot);
           if (deltaChars > 0) {
             recordStreamDelta(
-              sampleAssistantTailText(conversationSnapshot, deltaChars),
+              sampleAssistantTailText(domConversationSnapshot, deltaChars),
               performance.now()
             );
           }
@@ -2229,9 +2451,9 @@
             consecutiveIdleGrowth += 1;
             if (consecutiveIdleGrowth >= 2) {
               consecutiveIdleGrowth = 0;
-              enterWaitingState(performance.now(), prevSnapshot);
+              enterWaitingState(performance.now(), prevDomSnapshot);
               recordStreamDelta(
-                sampleAssistantTailText(conversationSnapshot, deltaChars),
+                sampleAssistantTailText(domConversationSnapshot, deltaChars),
                 performance.now()
               );
             }
@@ -2255,7 +2477,7 @@
                 ? Math.max(1, deltaChars || currLast.lastChars)
                 : Math.max(1, deltaChars || currLast.lastChars - speedState.baselineAssistantChars);
           recordStreamDelta(
-            sampleAssistantTailText(conversationSnapshot, growChars),
+            sampleAssistantTailText(domConversationSnapshot, growChars),
             performance.now()
           );
         } else if (speedState.sawBreakBtn && !genDom && performance.now() - speedState.waitStartMs > 450) {
@@ -2265,7 +2487,7 @@
         if (genDom) speedState.sawBreakBtn = true;
         if (deltaChars > 0) {
           recordStreamDelta(
-            sampleAssistantTailText(conversationSnapshot, deltaChars),
+            sampleAssistantTailText(domConversationSnapshot, deltaChars),
             performance.now()
           );
         } else if (speedState.sawBreakBtn && !genDom && !fastSettleTimer) {
@@ -2671,6 +2893,18 @@
       .head-update-pill.has-new:hover { filter: brightness(1.08); }
       .head-update-pill.checking svg { animation: dbcvSpin 0.8s linear infinite; }
       .modal-head .grow { flex: 1; }
+      @media (max-width: 640px) {
+        .modal-head { flex-wrap: wrap; gap: 8px; padding: 10px 12px; }
+        .modal-head #tabBar {
+          order: 4;
+          width: 100%;
+          display: grid;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+        }
+        .modal-head #tabBar .opt { padding: 0 4px; font-size: 11px; text-align: center; }
+        .brand-title { font-size: 12.5px; gap: 6px; }
+        .head-update-pill span { display: none; }
+      }
       .close-btn {
         border: 1px solid var(--line);
         background: var(--pill);
@@ -4164,10 +4398,11 @@
     els.backdrop.hidden = false;
     renderDashboard();
     syncDoubaoIndexedDbHistory();
+    syncStateWithDaemon();
     if (!runtimeState.quotaLastFetchedMs || Date.now() - runtimeState.quotaLastFetchedMs > 45000) {
-      syncRuntimeMeta({ includeQuota: true });
+      syncRuntimeMeta({ includeQuota: true, includeConversation: true });
     } else {
-      syncRuntimeMeta({ includeQuota: false });
+      syncRuntimeMeta({ includeQuota: false, includeConversation: true });
     }
   }
 
@@ -4802,13 +5037,15 @@
         const pctW = Math.max(3, Math.round((t.tokens / maxTok) * 100));
         const sharePct = Math.max(1, Math.round((t.tokens / totalConvTok) * 100));
         const tag =
-          t.thinkingTokens > 0
-            ? `思考 ${formatCompact(t.thinkingTokens)}`
-            : t.mediaTokens > 0
-              ? `代码/附件`
-              : t.role === 'user'
-                ? '提问'
-                : '回答';
+          t.toolCount > 0
+            ? `工具 ${t.toolCount}步`
+            : t.thinkingTokens > 0
+              ? `思考 ${formatCompact(t.thinkingTokens)}`
+              : t.mediaTokens > 0
+                ? `代码/附件`
+                : t.role === 'user'
+                  ? '提问'
+                  : '回答';
         return `
           <div class="ctx-row" data-turn-idx="${idx}" data-part="${part}" title="占本会话 ${sharePct}% · 点击定位到豆包原对话第 ${idx + 1} 条消息">
             <i class="pdot k-${part}"></i>
@@ -5002,14 +5239,35 @@
         if (e.target.closest('.ctx-copy-btn')) return;
         const idx = Number(row.dataset.turnIdx);
         const targetTurn = conversationSnapshot.turns[idx];
-        if (targetTurn?.el) {
+        let targetEl = targetTurn?.el;
+        if (!targetEl && targetTurn?.domId) {
+          try {
+            const escId =
+              typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                ? CSS.escape(targetTurn.domId)
+                : targetTurn.domId.replace(/"/g, '');
+            targetEl = document.querySelector(`[data-message-id="${escId}"]`);
+          } catch {}
+        }
+        if (targetEl && document.contains(targetEl)) {
           closeDashboard();
-          targetTurn.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          const prevOutline = targetTurn.el.style.outline;
-          targetTurn.el.style.outline = '2px solid #a5b4fc';
+          targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          const prevOutline = targetEl.style.outline;
+          targetEl.style.outline = '2px solid #a5b4fc';
           setTimeout(() => {
-            targetTurn.el.style.outline = prevOutline;
+            targetEl.style.outline = prevOutline;
           }, 1800);
+        } else {
+          // Message is currently virtualized off-screen in v_list: scroll container proportionally
+          const scroller =
+            document.querySelector('[data-testid="message-list"]')?.parentElement ||
+            document.querySelector('[data-testid="message-list"]');
+          if (scroller && scroller.scrollHeight > scroller.clientHeight) {
+            closeDashboard();
+            const ratio = conversationSnapshot.turns.length > 1 ? idx / (conversationSnapshot.turns.length - 1) : 0;
+            scroller.scrollTo({ top: Math.round(ratio * scroller.scrollHeight), behavior: 'smooth' });
+            showToast(`已定位至第 #${idx + 1} 条消息附近（虚拟列表加载中）`);
+          }
         }
       });
     });
@@ -5086,8 +5344,15 @@
 
     const statePill = els.modalBody.querySelector('#ctxStatePill');
     if (statePill) {
-      statePill.className = `ctx-state ${isLive ? 'live' : runtimeState.activeModel ? 'synced' : ''}`;
-      statePill.innerHTML = `<i></i><span>${isLive ? '实时生成' : runtimeState.activeModel ? '已同步模型' : '估算'}</span>`;
+      const stateText = isLive
+        ? '实时生成'
+        : runtimeState.storeActive
+          ? '全量会话穿透'
+          : runtimeState.activeModel
+            ? '已同步模型'
+            : '估算';
+      statePill.className = `ctx-state ${isLive ? 'live' : runtimeState.storeActive || runtimeState.activeModel ? 'synced' : ''}`;
+      statePill.innerHTML = `<i></i><span>${stateText}</span>`;
     }
 
     const healthEl = els.modalBody.querySelector('#ctxHealthBadge');
@@ -5198,8 +5463,8 @@
           <span class="ctx-title">上下文窗口</span>
           <span class="grow"></span>
           <code class="ctx-model" id="ctxModelBadge">${escapeHtml(getActiveModelDisplayLine())}</code>
-          <span class="ctx-state ${isLive ? 'live' : runtimeState.activeModel ? 'synced' : ''}" id="ctxStatePill">
-            <i></i><span>${isLive ? '实时生成' : runtimeState.activeModel ? '已同步模型' : '估算'}</span>
+          <span class="ctx-state ${isLive ? 'live' : runtimeState.storeActive || runtimeState.activeModel ? 'synced' : ''}" id="ctxStatePill">
+            <i></i><span>${isLive ? '实时生成' : runtimeState.storeActive ? '全量会话穿透' : runtimeState.activeModel ? '已同步模型' : '估算'}</span>
           </span>
         </div>
 
@@ -5289,40 +5554,51 @@
     let db = null;
     try {
       const dbs = await indexedDB.databases();
-      const pc = Array.isArray(dbs) ? dbs.find((d) => d && typeof d.name === 'string' && d.name.startsWith('DoubaoPC_')) : null;
-      if (!pc) {
+      const pcDbs = Array.isArray(dbs)
+        ? dbs.filter((d) => d && typeof d.name === 'string' && d.name.startsWith('DoubaoPC_'))
+        : [];
+      if (!pcDbs.length) {
         idbHistoryState.loaded = true;
         idbHistoryState.lastSyncMs = Date.now();
         return;
       }
 
-      // Open WITHOUT version number so onupgradeneeded can never trigger
-      db = await new Promise((resolve, reject) => {
-        const req = indexedDB.open(pc.name);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error || new Error('open failed'));
-      });
-
-      const stores = Array.from(db.objectStoreNames || []);
-      const targetStores = ['conversationListDataSnapshots', 'conversations'].filter((s) => stores.includes(s));
       const allRows = [];
-
-      for (const storeName of targetStores) {
+      for (const pc of pcDbs) {
         try {
-          const rows = await new Promise((resolve, reject) => {
-            const tx = db.transaction(storeName, 'readonly');
-            const req = tx.objectStore(storeName).getAll();
-            req.onsuccess = () => resolve(req.result || []);
-            req.onerror = () => reject(req.error);
+          // Open WITHOUT version number so onupgradeneeded can never trigger
+          db = await new Promise((resolve, reject) => {
+            const req = indexedDB.open(pc.name);
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error || new Error('open failed'));
           });
-          if (Array.isArray(rows) && rows.length) allRows.push(...rows);
-        } catch {}
-      }
 
-      try {
-        db.close();
-      } catch {}
-      db = null;
+          const stores = Array.from(db.objectStoreNames || []);
+          const targetStores = ['conversationListDataSnapshots', 'conversations'].filter((s) =>
+            stores.includes(s)
+          );
+
+          for (const storeName of targetStores) {
+            try {
+              const rows = await new Promise((resolve, reject) => {
+                const tx = db.transaction(storeName, 'readonly');
+                const req = tx.objectStore(storeName).getAll();
+                req.onsuccess = () => resolve(req.result || []);
+                req.onerror = () => reject(req.error);
+              });
+              if (Array.isArray(rows) && rows.length) allRows.push(...rows);
+            } catch {}
+          }
+        } catch {
+        } finally {
+          if (db) {
+            try {
+              db.close();
+            } catch {}
+            db = null;
+          }
+        }
+      }
 
       // Recursively discover conversation metadata objects (sanitized — zero titles/IDs/text stored)
       const convNodes = [];
@@ -5561,12 +5837,52 @@
           }
         }
 
-        // Merge hourly & hourlyTurns from measured (and backfill from historical if measured day lacked hourly buckets)
+        // Merge hourly & hourlyTurns from measured and reconcile pre-hourly legacy tokens so Today 24H sum matches Hero 100%
         const mergedHourly = { ...(mStat.hourly || {}) };
         const mergedHourlyTurns = { ...(mStat.hourlyTurns || {}) };
         if (Object.keys(mergedHourly).length === 0 && hStat?.hourly) {
           Object.assign(mergedHourly, hStat.hourly);
           if (hStat.hourlyTurns) Object.assign(mergedHourlyTurns, hStat.hourlyTurns);
+        }
+        const dayTotTok = Number(mStat.tokens || 0);
+        const dayTotTurns = Number(mStat.turns || 0);
+        const hKeys = Object.keys(mergedHourly).filter((hk) => Number(mergedHourly[hk] || 0) > 0);
+        if (dayTotTok > 0) {
+          if (hKeys.length === 0) {
+            const defH = k === todayKey ? String(now.getHours()) : '14';
+            mergedHourly[defH] = dayTotTok;
+            mergedHourlyTurns[defH] = dayTotTurns;
+          } else {
+            const sumH = hKeys.reduce((s, hk) => s + Number(mergedHourly[hk] || 0), 0);
+            if (dayTotTok > sumH && sumH > 0) {
+              const scale = dayTotTok / sumH;
+              let assigned = 0;
+              hKeys.forEach((hk, idx) => {
+                if (idx === hKeys.length - 1) {
+                  mergedHourly[hk] = Math.max(0, dayTotTok - assigned);
+                } else {
+                  const val = Math.round(Number(mergedHourly[hk] || 0) * scale);
+                  mergedHourly[hk] = val;
+                  assigned += val;
+                }
+              });
+            }
+            const sumHT = hKeys.reduce((s, hk) => s + Number(mergedHourlyTurns[hk] || 0), 0);
+            if (dayTotTurns > sumHT) {
+              let assignedT = 0;
+              const totScaledTok = Math.max(1, hKeys.reduce((s, hk) => s + Number(mergedHourly[hk] || 0), 0));
+              hKeys.forEach((hk, idx) => {
+                if (idx === hKeys.length - 1) {
+                  mergedHourlyTurns[hk] = Math.max(1, dayTotTurns - assignedT);
+                } else {
+                  const share = Number(mergedHourly[hk] || 0) / totScaledTok;
+                  const valT = Math.max(1, Math.round(dayTotTurns * share));
+                  mergedHourlyTurns[hk] = valT;
+                  assignedT += valT;
+                }
+              });
+            }
+          }
         }
 
         effectiveDailyMap[k] = {
@@ -5726,7 +6042,18 @@
         : ledger.tpsCount > 0
           ? ledger.tpsSum / ledger.tpsCount
           : speedState.settledTps;
-    const effPeakTps = peakTps || ledger.peakTps || speedState.settledTps || 0;
+    const rawPeakTps = peakTps || ledger.peakTps || speedState.settledTps || 0;
+    const recentMaxTps = Math.max(
+      0,
+      ...(Array.isArray(ledger.recent) ? ledger.recent.map((r) => Number(r?.tps || 0)) : [])
+    );
+    // Clean legacy v1.3 150/180 exact integer clamp-ceiling artifact when post-guard real recent speeds exist,
+    // and ensure peak never mathematically falls below effective average speed
+    const cleanedPeakTps =
+      (rawPeakTps === 150 || rawPeakTps === 180) && recentMaxTps > 0 && recentMaxTps < 140
+        ? recentMaxTps
+        : rawPeakTps;
+    const effPeakTps = Math.max(effAvgTps || 0, cleanedPeakTps || 0);
     const effAvgTtft =
       ttftCount > 0
         ? ttftSum / ttftCount
@@ -7057,7 +7384,8 @@
         ttftSum: 0,
         ttftCount: 0,
       };
-      saveLedger();
+      saveLedger(true);
+      syncStateWithDaemon({ clearLedger: true });
       if (settings.usageScope === 'merged' && idbHistoryState.totalConvs > 0) {
         settings.usageScope = 'measured';
         saveSettings();
@@ -7369,15 +7697,21 @@
       renderUsageView();
     } else if (activeTab === 'export') {
       const turnCount = conversationSnapshot.turns.length;
+      const toolTotal = Number(conversationSnapshot.totalToolCount || 0);
+      const storeHint = runtimeState.storeActive
+        ? `已穿透全量会话${toolTotal > 0 ? ` · 含 ${toolTotal} 步工具` : ''}`
+        : turnCount > 0
+          ? '就绪'
+          : '空会话';
       const summaryBanner =
         turnCount > 0
           ? `当前对话共 <strong>${turnCount}</strong> 条消息 · 约 <strong>${formatCompact(conversationSnapshot.totalTokens)}</strong> tokens · ${escapeHtml(getActiveModelDisplayLine())}`
           : '当前页面暂无可导出的对话消息';
 
       els.modalBody.innerHTML = `
-        <div class="panel-card" style="padding:10px 13px;display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <div class="panel-card" style="padding:10px 13px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
           <span style="font-size:12px">${summaryBanner}</span>
-          <span class="range-badge">${turnCount > 0 ? '就绪' : '空会话'}</span>
+          <span class="range-badge">${escapeHtml(storeHint)}</span>
         </div>
         <div class="prefs">
           <div class="form-row">
@@ -7399,6 +7733,16 @@
               ${[10, 11, 12, 13, 14]
                 .map((pt) => `<button class="opt ${Number(settings.exportFontPt) === pt ? 'active' : ''}" data-exp-font="${pt}" type="button">${pt} pt</button>`)
                 .join('')}
+            </div>
+          </div>
+          <div class="form-row">
+            <div>
+              <div class="form-title">包含深度思考与工具执行摘要</div>
+              <div class="form-desc">开启后以折叠块附带本轮思维链与工具调用步数</div>
+            </div>
+            <div class="segs" id="expThinkPills">
+              <button class="opt ${settings.exportIncludeThinking ? 'active' : ''}" data-exp-think="1" type="button">开启</button>
+              <button class="opt ${!settings.exportIncludeThinking ? 'active' : ''}" data-exp-think="0" type="button">关闭</button>
             </div>
           </div>
           <div class="form-row">
@@ -7438,6 +7782,14 @@
         saveSettings();
       });
 
+      els.modalBody.querySelector('#expThinkPills')?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-exp-think]');
+        if (!btn) return;
+        settings.exportIncludeThinking = btn.dataset.expThink === '1';
+        els.modalBody.querySelectorAll('[data-exp-think]').forEach((b) => b.classList.toggle('active', b === btn));
+        saveSettings();
+      });
+
       els.modalBody.querySelector('#expBrandPills')?.addEventListener('click', (e) => {
         const btn = e.target.closest('[data-exp-brand]');
         if (!btn) return;
@@ -7453,6 +7805,7 @@
         assistantLabel: settings.exportAssistantLabel,
         fontPt: settings.exportFontPt,
         brandHeader: settings.exportBrandHeader,
+        includeThinking: settings.exportIncludeThinking,
         totalTokens: conversationSnapshot.totalTokens,
         totalChars: conversationSnapshot.totalChars,
       });
@@ -7624,7 +7977,10 @@
 
   function setupListeners() {
     addTrackedListener(window, '__dbcv_daemon_ready__', () => {
-      if (!tornDown) refreshUpdateCardInPlace();
+      if (!tornDown) {
+        refreshUpdateCardInPlace();
+        syncStateWithDaemon();
+      }
     });
 
     addTrackedListener(window, '__dbcv_rpc_res__', (e) => {
@@ -7755,9 +8111,9 @@
     });
     addTrackedInterval(schedulePositionCapsule, 900);
     addTrackedInterval(refreshConversationAndCheckGrowth, 1200);
-    // Lightweight in-memory model/effort sync (zero network calls)
+    // Lightweight in-memory model/effort/full-conversation sync (zero network calls)
     addTrackedInterval(() => {
-      if (!tornDown) syncRuntimeMeta({ includeQuota: false });
+      if (!tornDown) syncRuntimeMeta({ includeQuota: false, includeConversation: true });
     }, 2500);
 
     if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
@@ -7871,19 +8227,21 @@
     if (tornDown) return;
     loadUpdateCache();
     routeSettledAt = performance.now() + 3200;
-    conversationSnapshot = extractConversation();
+    domConversationSnapshot = extractConversation();
+    conversationSnapshot = domConversationSnapshot;
     ensureMounted();
     syncHeaderUpdatePill();
     setupListeners();
     renderAll();
+    syncStateWithDaemon();
     if (isDoubaoGeneratingDom()) {
       refreshConversationAndCheckGrowth();
     }
-    // Initial read-only sync of active model & official Doubao quota after hydration
+    // Initial read-only sync of active model, full store conversation & official Doubao quota after hydration
     initQuotaTimer = setTimeout(() => {
       initQuotaTimer = null;
-      if (!tornDown) syncRuntimeMeta({ includeQuota: true });
-    }, 1200);
+      if (!tornDown) syncRuntimeMeta({ includeQuota: true, includeConversation: true });
+    }, 1000);
     // Throttled background GitHub update check (every 4 hours)
     if (
       settings.autoCheckUpdate !== false &&

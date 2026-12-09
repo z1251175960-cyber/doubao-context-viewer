@@ -1,4 +1,5 @@
 .watch.pid
+.sync-state.json
 *.pid
 *.log
 *.zip
