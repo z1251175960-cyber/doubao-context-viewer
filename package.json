@@ -1,6 +1,6 @@
 {
   "name": "doubao-context-viewer",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "参考 Magpie 与 antigravity-context-viewer 设计的豆包桌面端与网页版额度、200 格上下文构成、流式测速与对话导出看板",
   "license": "MIT",
   "repository": {

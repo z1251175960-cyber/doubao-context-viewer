@@ -1,5 +1,5 @@
 ((rootGlobal) => {
-  const VERSION = '1.6.0';
+  const VERSION = '1.7.0';
   const GITHUB_REPO = 'z1251175960-cyber/doubao-context-viewer';
   const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO}`;
   const GITHUB_API_LATEST = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
@@ -811,15 +811,24 @@
 </html>`;
   }
 
-  // --- v1.6.0 Pure Analytics, Model Resolution, Cost & SVG Geometry Helpers ---
+  // --- v1.7.0 Pure Analytics, Model Resolution, Cost & SVG Geometry Helpers ---
   const BUILTIN_MODEL_KEY_MAP = {
-    '0': '豆包 快速',
-    '3': '豆包 专家',
+    '0': '豆包 · 快速',
+    '3': '豆包 · 专家',
     '4': '豆包 2.1 Turbo',
     '5': '豆包 2.1 Pro',
-    '9': '工作 · 自动',
+    '9': '豆包 · 工作自动',
     'seed-lite-7b': '豆包 2.1 Lite',
   };
+
+  const BARE_DOUBAO_TIER_SET = new Set(['专家', '快速', '极速', '自动', '标准', '深入研究', '深度思考']);
+
+  function normalizeDoubaoModelDisplay(name) {
+    const clean = String(name || '').trim();
+    if (!clean) return '豆包默认模型';
+    if (BARE_DOUBAO_TIER_SET.has(clean)) return `豆包 · ${clean}`;
+    return clean;
+  }
 
   function resolveDoubaoModelName(rawKey, catalog = null) {
     if (rawKey === null || rawKey === undefined || rawKey === '') return '豆包默认模型';
@@ -828,7 +837,7 @@
 
     if (Array.isArray(catalog)) {
       const hit = catalog.find((item) => item && String(item.key) === keyStr && item.name);
-      if (hit) return String(hit.name).trim();
+      if (hit) return normalizeDoubaoModelDisplay(hit.name);
     }
 
     if (BUILTIN_MODEL_KEY_MAP[keyStr]) return BUILTIN_MODEL_KEY_MAP[keyStr];
@@ -839,7 +848,7 @@
         .replace(/^person-/i, '')
         .replace(/[-_]\d{6,8}$/, '')
         .trim();
-      if (!slug) return '豆包默认模型';
+      if (!slug) return `未知模型 (${keyStr.slice(0, 24)})`;
 
       // Merge dotted version numbers: v4-1 -> V4.1, k3-1 -> K3.1, 5-4 -> 5.4, 2-6 -> 2.6
       slug = slug
@@ -883,10 +892,10 @@
         .join(' ')
         .replace(/\s+/g, ' ')
         .trim();
-      return formatted || '豆包默认模型';
+      return formatted ? normalizeDoubaoModelDisplay(formatted) : `未知模型 (${keyStr.slice(0, 24)})`;
     }
 
-    return '豆包默认模型';
+    return `未知模型 (${keyStr.slice(0, 24)})`;
   }
 
   function estimateApiReferenceCny(modelName, tokens) {
@@ -1067,6 +1076,7 @@
         computeQuotaView,
         allocateWaffleCells,
         computeHeadroomTurns,
+        normalizeDoubaoModelDisplay,
         resolveDoubaoModelName,
         estimateApiReferenceCny,
         formatCny,
@@ -1166,6 +1176,8 @@
     ttftSec: null,
     streamChars: 0,
     streamTokens: 0,
+    firstChunkTokens: 0,
+    firstChunkChars: 0,
     streamThinkingTokens: 0,
     streamAnswerTokens: 0,
     emaTps: null,
@@ -1236,7 +1248,9 @@
   let cachedHostDark = null;
   let inlineSlotState = { active: false, tier: 'full', maxWidth: 0 };
   let ctxFilterTab = 'all';
+  let ctxSearchQuery = '';
   let ctxShowAll = false;
+  let themeDetectCache = { val: true, at: 0 };
   let usageRange = '30d';
   let usageSubView = 'overview';
   let usageVisualType = 'wave';
@@ -1464,7 +1478,7 @@
 
   function detectCurrentModelName() {
     if (runtimeState.activeModel?.name) {
-      return runtimeState.activeModel.name.slice(0, 32);
+      return normalizeDoubaoModelDisplay(runtimeState.activeModel.name).slice(0, 32);
     }
     try {
       const btn = document.querySelector('[data-testid="chat_input_action_model"]');
@@ -1479,7 +1493,7 @@
           .replace(/\s+/g, ' ')
           .trim();
         if (cleaned && cleaned.length >= 2) {
-          return cleaned.slice(0, 32);
+          return normalizeDoubaoModelDisplay(cleaned).slice(0, 32);
         }
       }
     } catch {}
@@ -1515,6 +1529,8 @@
 
     if (!entry.hourly) entry.hourly = {};
     entry.hourly[hourKey] = (entry.hourly[hourKey] || 0) + turnTokens;
+    if (!entry.hourlyTurns) entry.hourlyTurns = {};
+    entry.hourlyTurns[hourKey] = (entry.hourlyTurns[hourKey] || 0) + 1;
 
     if (!entry.models) entry.models = {};
     const dm = entry.models[modelName] || {
@@ -1595,24 +1611,38 @@
     saveLedger();
   }
 
-  function detectThemeIsDark() {
+  function detectThemeIsDark(forceSample = false) {
     if (settings.theme === 'dark') return true;
     if (settings.theme === 'light') return false;
+    const now = Date.now();
+    if (!forceSample && themeDetectCache.at > 0 && now - themeDetectCache.at < 1500) {
+      return themeDetectCache.val;
+    }
+    let resolved = true;
     try {
       const attrTheme =
         document.documentElement.getAttribute('data-theme') ||
         document.body?.getAttribute('data-theme') ||
         '';
-      if (/dark/i.test(attrTheme)) return true;
-      if (/light/i.test(attrTheme)) return false;
-      const bg = getComputedStyle(document.body || document.documentElement).backgroundColor;
-      const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-      if (m) {
-        const lum = 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
-        return lum < 128;
+      if (/dark/i.test(attrTheme)) {
+        resolved = true;
+      } else if (/light/i.test(attrTheme)) {
+        resolved = false;
+      } else {
+        const bg = getComputedStyle(document.body || document.documentElement).backgroundColor;
+        const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+        if (m) {
+          const lum = 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
+          resolved = lum < 128;
+        } else {
+          resolved = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        }
       }
-    } catch {}
-    return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    } catch {
+      resolved = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    }
+    themeDetectCache = { val: resolved, at: now };
+    return resolved;
   }
 
   function isExcludedElement(el) {
@@ -1920,6 +1950,8 @@
     speedState.ttftSec = null;
     speedState.streamChars = 0;
     speedState.streamTokens = 0;
+    speedState.firstChunkTokens = 0;
+    speedState.firstChunkChars = 0;
     speedState.streamThinkingTokens = 0;
     speedState.streamAnswerTokens = 0;
     speedState.emaTps = null;
@@ -1957,6 +1989,8 @@
     speedState.lastDeltaMs = firstTokenMs;
     speedState.activeStreamMs = 0;
     speedState.chunkCount = 0;
+    speedState.firstChunkTokens = 0;
+    speedState.firstChunkChars = 0;
     speedState.isPausedForTool = false;
     startFastPollIfNeeded();
     resetSettleIdleTimer();
@@ -1982,16 +2016,29 @@
     speedState.isPausedForTool = false;
 
     const est = estimateTokens(deltaText);
+    if (speedState.chunkCount === 1) {
+      speedState.firstChunkTokens = est.tokens;
+      speedState.firstChunkChars = est.chars;
+    }
     speedState.streamChars += est.chars;
     speedState.streamTokens += est.tokens;
     if (kind === 'thinking') speedState.streamThinkingTokens += est.tokens;
     else speedState.streamAnswerTokens += est.tokens;
     speedState.lastDeltaMs = nowMs;
 
-    if (speedState.chunkCount >= 2 || nowMs - speedState.streamStartMs >= 350) {
-      const activeSec = Math.max(0.35, speedState.activeStreamMs / 1000);
-      const instantTps = Math.min(180, speedState.streamTokens / activeSec);
-      const instantCps = Math.min(300, speedState.streamChars / activeSec);
+    // Require >= 2 chunks and >= 380ms active delta span; discount large initial snapshot bursts (>20 tok)
+    if (speedState.chunkCount >= 2 && speedState.activeStreamMs >= 380) {
+      const activeSec = speedState.activeStreamMs / 1000;
+      const effTokens =
+        speedState.firstChunkTokens > 20
+          ? Math.max(1, speedState.streamTokens - speedState.firstChunkTokens)
+          : speedState.streamTokens;
+      const effChars =
+        speedState.firstChunkTokens > 20
+          ? Math.max(1, speedState.streamChars - speedState.firstChunkChars)
+          : speedState.streamChars;
+      const instantTps = Math.min(180, effTokens / activeSec);
+      const instantCps = Math.min(300, effChars / activeSec);
       speedState.emaTps =
         speedState.emaTps == null ? instantTps : speedState.emaTps * 0.55 + instantTps * 0.45;
       speedState.emaCps =
@@ -2017,11 +2064,19 @@
       speedState.activeStreamMs > 0
         ? speedState.activeStreamMs
         : endMs - (speedState.streamStartMs || endMs);
+    const validRate = speedState.chunkCount >= 2 && speedState.activeStreamMs >= 280;
     const activeSec = Math.max(0.35, rawElapsedMs / 1000);
-    const validRate = speedState.chunkCount >= 2 || activeSec >= 0.35;
 
-    const fallbackTps = Math.min(180, finalTokens / activeSec);
-    const fallbackCps = Math.min(300, finalChars / activeSec);
+    const effTokens =
+      validRate && speedState.firstChunkTokens > 20
+        ? Math.max(1, finalTokens - speedState.firstChunkTokens)
+        : finalTokens;
+    const effChars =
+      validRate && speedState.firstChunkTokens > 20
+        ? Math.max(1, finalChars - speedState.firstChunkChars)
+        : finalChars;
+    const fallbackTps = Math.min(180, effTokens / activeSec);
+    const fallbackCps = Math.min(300, effChars / activeSec);
     speedState.phase = 'settled';
     speedState.settledTps = speedState.emaTps ?? (validRate ? fallbackTps : null);
     speedState.settledCps = speedState.emaCps ?? (validRate ? fallbackCps : null);
@@ -2989,6 +3044,13 @@
       .ctx-tip-head { display: flex; align-items: center; gap: 6px; }
       .ctx-tip-head .grow { flex: 1; }
       .ctx-tip-sub { color: #a1a1aa; font-size: 10.5px; }
+      .light .ctx-tip {
+        background: #ffffff;
+        color: #1c1c21;
+        border-color: #d8d8e0;
+        box-shadow: 0 10px 26px rgba(20, 22, 30, 0.14);
+      }
+      .light .ctx-tip-sub { color: #666670; }
 
       i.pdot {
         display: inline-block;
@@ -3045,6 +3107,36 @@
       }
       .ctx-contents-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
       .ctx-contents-head .grow { flex: 1; }
+      .ctx-search {
+        height: 24px;
+        width: 152px;
+        padding: 0 8px;
+        border-radius: 7px;
+        border: 1px solid var(--line);
+        background: var(--card-2);
+        color: var(--fg);
+        font-size: 11px;
+        font-family: inherit;
+        outline: none;
+        transition: border-color 0.14s ease, width 0.16s ease;
+      }
+      .ctx-search::placeholder { color: var(--muted); }
+      .ctx-search:focus { border-color: var(--accent); width: 184px; }
+      .ctx-copy-btn {
+        flex: none;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted);
+        border-radius: 5px;
+        padding: 1px 6px;
+        font-size: 10px;
+        cursor: pointer;
+        font-family: inherit;
+        opacity: 0;
+        transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+      }
+      .ctx-row:hover .ctx-copy-btn, .ctx-copy-btn:focus { opacity: 1; }
+      .ctx-copy-btn:hover { background: var(--card); border-color: var(--line); color: var(--fg); }
       .ctx-rows { display: flex; flex-direction: column; gap: 2px; }
       .ctx-row {
         display: flex;
@@ -3664,6 +3756,7 @@
       }
       .u-feed-table tr:last-child td { border-bottom: none; }
       .u-feed-table tr:hover td { background: rgba(255, 255, 255, 0.025); }
+      .light .u-feed-table tr:hover td { background: rgba(28, 28, 33, 0.035); }
       .u-speed-badge {
         display: inline-flex;
         align-items: center;
@@ -4673,28 +4766,33 @@
 
   function getFilteredTurns() {
     const turns = conversationSnapshot.turns || [];
-    if (ctxFilterTab === 'all') return turns.map((t, idx) => ({ t, idx }));
+    let list = turns.map((t, idx) => ({ t, idx }));
     if (ctxFilterTab === 'user') {
-      return turns.map((t, idx) => ({ t, idx })).filter(({ t }) => t.role === 'user');
+      list = list.filter(({ t }) => t.role === 'user');
+    } else if (ctxFilterTab === 'assistant') {
+      list = list.filter(({ t }) => t.role === 'assistant');
+    } else if (ctxFilterTab === 'thinking') {
+      list = list.filter(({ t }) => (t.thinkingTokens || 0) > 0 || (t.mediaTokens || 0) > 0);
     }
-    if (ctxFilterTab === 'assistant') {
-      return turns.map((t, idx) => ({ t, idx })).filter(({ t }) => t.role === 'assistant');
+    const q = String(ctxSearchQuery || '').trim().toLowerCase();
+    if (q) {
+      list = list.filter(({ t }) => String(t.text || '').toLowerCase().includes(q));
     }
-    if (ctxFilterTab === 'thinking') {
-      return turns
-        .map((t, idx) => ({ t, idx }))
-        .filter(({ t }) => (t.thinkingTokens || 0) > 0 || (t.mediaTokens || 0) > 0);
-    }
-    return turns.map((t, idx) => ({ t, idx }));
+    return list;
   }
 
   function buildContextRowsHtml() {
     const filtered = getFilteredTurns();
     if (!filtered.length) {
-      return '<div style="text-align:center;padding:18px 8px;color:var(--muted);font-size:11.5px">当前筛选下暂无对话消息，发送一条消息即可开始实时统计。</div>';
+      const emptyNote = ctxSearchQuery.trim()
+        ? `未找到包含“${escapeHtml(ctxSearchQuery.trim())}”的消息`
+        : '当前筛选下暂无对话消息，发送一条消息即可开始实时统计。';
+      return `<div style="text-align:center;padding:16px 8px;color:var(--muted);font-size:11.5px">${emptyNote}</div>`;
     }
     const maxTok = Math.max(1, ...filtered.map(({ t }) => t.tokens || 0));
-    const limit = ctxShowAll ? filtered.length : Math.min(filtered.length, 8);
+    const totalConvTok = Math.max(1, conversationSnapshot.totalTokens || 1);
+    const defaultCap = 6;
+    const limit = ctxShowAll ? filtered.length : Math.min(filtered.length, defaultCap);
     const rowsHtml = filtered
       .slice(0, limit)
       .map(({ t, idx }) => {
@@ -4702,6 +4800,7 @@
         const roleName = t.role === 'user' ? settings.exportUserLabel : settings.exportAssistantLabel;
         const preview = escapeHtml(t.text.replace(/\s+/g, ' ').slice(0, 96));
         const pctW = Math.max(3, Math.round((t.tokens / maxTok) * 100));
+        const sharePct = Math.max(1, Math.round((t.tokens / totalConvTok) * 100));
         const tag =
           t.thinkingTokens > 0
             ? `思考 ${formatCompact(t.thinkingTokens)}`
@@ -4711,12 +4810,13 @@
                 ? '提问'
                 : '回答';
         return `
-          <div class="ctx-row" data-turn-idx="${idx}" data-part="${part}" title="点击定位到豆包原对话中的第 ${idx + 1} 条消息">
+          <div class="ctx-row" data-turn-idx="${idx}" data-part="${part}" title="占本会话 ${sharePct}% · 点击定位到豆包原对话第 ${idx + 1} 条消息">
             <i class="pdot k-${part}"></i>
             <span class="ctx-row-name">
               <b>#${idx + 1} ${escapeHtml(roleName)}</b>
               <span>${preview}</span>
             </span>
+            <button class="ctx-copy-btn" data-copy-turn="${idx}" type="button" title="复制第 #${idx + 1} 条消息正文">复制</button>
             <code class="ctx-tag">${escapeHtml(tag)}</code>
             <span class="ctx-mini"><i class="k-${part}" style="width:${pctW}%"></i></span>
             <span class="ctx-v">${formatCompact(t.tokens)}</span>
@@ -4726,7 +4826,7 @@
       .join('');
 
     const moreBtn =
-      filtered.length > 8
+      filtered.length > defaultCap
         ? `<button class="ctx-more" id="ctxMoreBtn" type="button">${ctxShowAll ? '收起列表' : `展开全部 ${filtered.length} 条消息`}</button>`
         : '';
     return rowsHtml + moreBtn;
@@ -4833,6 +4933,16 @@
       updateContextFilterUI();
     });
 
+    els.modalBody?.querySelector('#ctxSearchInput')?.addEventListener('input', (e) => {
+      ctxSearchQuery = String(e.target.value || '');
+      ctxShowAll = false;
+      const rowsEl = els.modalBody?.querySelector('#ctxRows');
+      if (rowsEl) {
+        rowsEl.innerHTML = buildContextRowsHtml();
+        bindContextRowClicks();
+      }
+    });
+
     bindContextRowClicks();
   }
 
@@ -4873,8 +4983,23 @@
   function bindContextRowClicks() {
     const rowsEl = els.modalBody?.querySelector('#ctxRows');
     if (!rowsEl) return;
+    rowsEl.querySelectorAll('.ctx-copy-btn').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.copyTurn);
+        const turn = conversationSnapshot.turns[idx];
+        if (!turn?.text) return;
+        try {
+          await navigator.clipboard.writeText(turn.text);
+          showToast(`已复制第 #${idx + 1} 条消息 (${formatCompact(turn.chars)} 字)`);
+        } catch {
+          showToast('剪贴板写入失败');
+        }
+      });
+    });
     rowsEl.querySelectorAll('.ctx-row').forEach((row) => {
-      row.addEventListener('click', () => {
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('.ctx-copy-btn')) return;
         const idx = Number(row.dataset.turnIdx);
         const targetTurn = conversationSnapshot.turns[idx];
         if (targetTurn?.el) {
@@ -5113,6 +5238,7 @@
         <div class="ctx-contents">
           <div class="ctx-contents-head">
             <span class="ctx-k">消息构成明细</span>
+            <input type="search" class="ctx-search" id="ctxSearchInput" placeholder="搜索本会话消息…" value="${escapeHtml(ctxSearchQuery)}" />
             <span class="grow"></span>
             <div class="segs" id="ctxFilterSegs">
               <button class="opt ${ctxFilterTab === 'all' ? 'active' : ''}" data-ctab="all" type="button">全部</button>
@@ -5239,6 +5365,7 @@
           tokens: 0,
           chars: 0,
           hourly: {},
+          hourlyTurns: {},
           models: {},
           isHistorical: true,
         };
@@ -5247,6 +5374,7 @@
         st.chars += chVal;
         const hk = String(Math.max(0, Math.min(23, hourNum)));
         st.hourly[hk] = (st.hourly[hk] || 0) + tokVal;
+        st.hourlyTurns[hk] = (st.hourlyTurns[hk] || 0) + turnsVal;
         const mv = st.models[modelName] || {
           turns: 0,
           tokens: 0,
@@ -5358,43 +5486,72 @@
       const hasMeasured = Boolean(mStat && (Number(mStat.tokens || 0) > 0 || Number(mStat.turns || 0) > 0));
 
       if (hasMeasured) {
-        // Normalize legacy unaccounted tokens on measured days so pseudo-models like "历史对话记录" never appear
+        // Normalize legacy unaccounted tokens/turns/speed/ttft on measured days so Hero & Model cards reconcile 100%
         const normModels = {};
         let accountedTok = 0;
         let accountedTurns = 0;
+        let accountedTpsSum = 0;
+        let accountedTpsCnt = 0;
+        let accountedTtftSum = 0;
+        let accountedTtftCnt = 0;
         if (mStat.models && typeof mStat.models === 'object') {
-          for (const [mName, mv] of Object.entries(mStat.models)) {
+          for (const [rawMName, mv] of Object.entries(mStat.models)) {
+            const mName = normalizeDoubaoModelDisplay(rawMName);
             const tk = Number(mv.tokens || 0);
             const tr = Number(mv.turns || 0);
+            const ts = Number(mv.tpsSum || 0);
+            const tc = Number(mv.tpsCount || 0);
+            const fs = Number(mv.ttftSum || 0);
+            const fc = Number(mv.ttftCount || 0);
             accountedTok += tk;
             accountedTurns += tr;
-            normModels[mName] = {
-              turns: tr,
-              tokens: tk,
-              chars: Number(mv.chars || 0),
-              tpsSum: Number(mv.tpsSum || 0),
-              tpsCount: Number(mv.tpsCount || 0),
-              ttftSum: Number(mv.ttftSum || 0),
-              ttftCount: Number(mv.ttftCount || 0),
+            accountedTpsSum += ts;
+            accountedTpsCnt += tc;
+            accountedTtftSum += fs;
+            accountedTtftCnt += fc;
+            const prev = normModels[mName] || {
+              turns: 0,
+              tokens: 0,
+              chars: 0,
+              tpsSum: 0,
+              tpsCount: 0,
+              ttftSum: 0,
+              ttftCount: 0,
             };
+            prev.turns += tr;
+            prev.tokens += tk;
+            prev.chars += Number(mv.chars || 0);
+            prev.tpsSum += ts;
+            prev.tpsCount += tc;
+            prev.ttftSum += fs;
+            prev.ttftCount += fc;
+            normModels[mName] = prev;
           }
         }
         const remTok = Math.max(0, Number(mStat.tokens || 0) - accountedTok);
         const remTurns = Math.max(0, Number(mStat.turns || 0) - accountedTurns);
-        if (remTok > 0) {
+        const remTpsSum = Math.max(0, Number(mStat.tpsSum || 0) - accountedTpsSum);
+        const remTpsCnt = Math.max(0, Number(mStat.tpsCount || 0) - accountedTpsCnt);
+        const remTtftSum = Math.max(0, Number(mStat.ttftSum || 0) - accountedTtftSum);
+        const remTtftCnt = Math.max(0, Number(mStat.ttftCount || 0) - accountedTtftCnt);
+        if (remTok > 0 || remTpsCnt > 0 || remTtftCnt > 0) {
           const existingKeys = Object.keys(normModels);
           if (existingKeys.length > 0 && accountedTok > 0) {
-            // Proportionally attribute legacy pre-v1.4 turns on the same day across observed models
+            // Proportionally attribute legacy pre-v1.4 tokens, turns, speed & TTFT across observed models on the same day
             for (const mk of existingKeys) {
               const ratio = normModels[mk].tokens / accountedTok;
               normModels[mk].tokens += Math.round(remTok * ratio);
               normModels[mk].turns += Math.round(remTurns * ratio);
+              normModels[mk].tpsSum += remTpsSum * ratio;
+              normModels[mk].tpsCount += remTpsCnt * ratio;
+              normModels[mk].ttftSum += remTtftSum * ratio;
+              normModels[mk].ttftCount += remTtftCnt * ratio;
             }
           } else {
             const fallbackName = detectCurrentModelName() || '豆包默认模型';
             normModels[fallbackName] = {
               turns: remTurns || Number(mStat.turns || 0),
-              tokens: remTok,
+              tokens: remTok || Number(mStat.tokens || 0),
               chars: Number(mStat.chars || 0),
               tpsSum: Number(mStat.tpsSum || 0),
               tpsCount: Number(mStat.tpsCount || 0),
@@ -5404,10 +5561,12 @@
           }
         }
 
-        // Merge hourly from measured (and backfill from historical if measured day lacked hourly buckets)
+        // Merge hourly & hourlyTurns from measured (and backfill from historical if measured day lacked hourly buckets)
         const mergedHourly = { ...(mStat.hourly || {}) };
+        const mergedHourlyTurns = { ...(mStat.hourlyTurns || {}) };
         if (Object.keys(mergedHourly).length === 0 && hStat?.hourly) {
           Object.assign(mergedHourly, hStat.hourly);
+          if (hStat.hourlyTurns) Object.assign(mergedHourlyTurns, hStat.hourlyTurns);
         }
 
         effectiveDailyMap[k] = {
@@ -5420,10 +5579,30 @@
           ttftSum: Number(mStat.ttftSum || 0),
           ttftCount: Number(mStat.ttftCount || 0),
           hourly: mergedHourly,
+          hourlyTurns: mergedHourlyTurns,
           models: normModels,
           source: 'measured',
         };
       } else if (hStat && (hStat.tokens > 0 || hStat.turns > 0)) {
+        const cleanHistModels = {};
+        if (hStat.models) {
+          for (const [rawMn, mv] of Object.entries(hStat.models)) {
+            const mn = normalizeDoubaoModelDisplay(rawMn);
+            const acc = cleanHistModels[mn] || {
+              turns: 0,
+              tokens: 0,
+              chars: 0,
+              tpsSum: 0,
+              tpsCount: 0,
+              ttftSum: 0,
+              ttftCount: 0,
+            };
+            acc.turns += Number(mv.turns || 0);
+            acc.tokens += Number(mv.tokens || 0);
+            acc.chars += Number(mv.chars || 0);
+            cleanHistModels[mn] = acc;
+          }
+        }
         effectiveDailyMap[k] = {
           turns: Number(hStat.turns || 0),
           tokens: Number(hStat.tokens || 0),
@@ -5434,7 +5613,8 @@
           ttftSum: 0,
           ttftCount: 0,
           hourly: { ...(hStat.hourly || {}) },
-          models: hStat.models || {},
+          hourlyTurns: { ...(hStat.hourlyTurns || {}) },
+          models: cleanHistModels,
           source: 'history',
         };
       }
@@ -5469,6 +5649,7 @@
     let peakDayTokens = 0;
     let peakDayKey = todayKey;
     const hourlyTotals = new Array(24).fill(0);
+    const hourlyTurnsTotals = new Array(24).fill(0);
     const modelTotals = {};
 
     const addDailyStat = (k, st) => {
@@ -5490,7 +5671,10 @@
       ttftCount += Number(st.ttftCount || 0);
       if (st.hourly) {
         for (let h = 0; h < 24; h++) {
-          hourlyTotals[h] += Number(st.hourly[String(h)] || 0);
+          const hTok = Number(st.hourly[String(h)] || 0);
+          hourlyTotals[h] += hTok;
+          const hTr = Number(st.hourlyTurns?.[String(h)] || 0);
+          hourlyTurnsTotals[h] += hTr > 0 ? hTr : hTok > 0 ? Math.max(1, Math.round(hTok / 410)) : 0;
         }
       }
       if (st.models) {
@@ -5582,60 +5766,158 @@
 
     const totalApiCny = modelList.reduce((sum, m) => sum + m.cny, 0);
 
-    // Build daily series (7d -> 7 pts, 30d/all -> 30 pts, today -> 7 pts with today highlighted)
-    const trendLen = rangeKey === '30d' || rangeKey === 'all' ? 30 : 7;
-    const dailySeries = [];
-    for (let i = trendLen - 1; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
-      const k = formatDateKey(d);
-      const st = effectiveDailyMap[k] || { turns: 0, tokens: 0, chars: 0, models: {}, source: 'measured' };
-      const idxFromStart = trendLen - 1 - i;
-      const showLabel =
-        trendLen <= 10 || idxFromStart === trendLen - 1 || idxFromStart === 0 || idxFromStart % 5 === 0;
-      let dayCny = 0;
-      const daySegments = [];
-      if (st.models) {
-        const sortedMs = Object.entries(st.models)
-          .map(([mn, mv]) => ({ name: mn, tokens: Number(mv.tokens || 0), turns: Number(mv.turns || 0) }))
-          .filter((x) => x.tokens > 0 || x.turns > 0)
-          .sort((a, b) => b.tokens - a.tokens);
-        for (const item of sortedMs) {
-          dayCny += estimateApiReferenceCny(item.name, item.tokens).cny;
-          daySegments.push({
-            name: item.name,
-            tokens: item.tokens,
-            turns: item.turns,
-            color: modelColorMap.get(item.name) || MODEL_COLOR_PALETTE[0],
-          });
-        }
-      } else if (st.tokens > 0) {
-        dayCny = estimateApiReferenceCny('', st.tokens).cny;
-      }
-
-      const srcBadge = st.tokens > 0 ? (st.source === 'history' ? ' · 历史' : ' · 实测') : '';
-      dailySeries.push({
-        key: k,
-        label: showLabel ? k.slice(5) : '',
-        tokens: Number(st.tokens || 0),
-        turns: Number(st.turns || 0),
-        chars: Number(st.chars || 0),
-        cny: dayCny,
-        source: st.source || 'measured',
-        segments: daySegments,
-        detail: `${k}${srcBadge} · ${st.turns || 0} 轮 · ${formatCompact(st.tokens || 0)} tok${dayCny > 0 ? ` · ≈ ${formatCny(dayCny)}` : ''}`,
-      });
-    }
-
     const hourlySeries = hourlyTotals.map((tok, h) => {
       const hStr = String(h).padStart(2, '0');
+      const hTr = hourlyTurnsTotals[h] || 0;
       return {
         hour: h,
         key: hStr,
-        label: `${hStr}:00`,
+        label: h % 3 === 0 ? `${hStr}:00` : '',
         tokens: tok,
-        detail: `${hStr}:00–${hStr}:59 · ${formatCompact(tok)} tok`,
+        turns: hTr,
+        detail: `${rangeKey === 'today' ? '今日 ' : ''}${hStr}:00–${hStr}:59 · ${hTr} 轮 · ${formatCompact(tok)} tok`,
       };
     });
+
+    // Adaptive trend series:
+    // - 'today' -> 24 hourly buckets (00:00..23:00)
+    // - '7d' -> 7 daily points, '30d' -> 30 daily points
+    // - 'all' -> exact daily points up to 45d, or 30 equal multi-day buckets spanning entire history
+    const dailySeries = [];
+    let seriesTitleWave = '近 30 天用量脉搏';
+    let seriesTitleBars = '近 30 天模型堆叠分布';
+
+    if (rangeKey === 'today') {
+      seriesTitleWave = '今日 24 小时用量脉搏';
+      seriesTitleBars = '今日 24 小时分段柱图';
+      const todayTopColor = modelList[0]?.color || MODEL_COLOR_PALETTE[0];
+      for (const hItem of hourlySeries) {
+        dailySeries.push({
+          key: hItem.key,
+          startKey: todayKey,
+          endKey: todayKey,
+          label: hItem.label,
+          tokens: hItem.tokens,
+          turns: hItem.turns,
+          chars: 0,
+          cny: 0,
+          source: 'measured',
+          segments: hItem.tokens > 0 ? [{ name: modelList[0]?.name || '豆包', tokens: hItem.tokens, turns: hItem.turns, color: todayTopColor }] : [],
+          detail: hItem.detail,
+        });
+      }
+    } else if (rangeKey === 'all' && rangeDaysCount > 45) {
+      const bucketCount = 30;
+      const bucketSize = Math.ceil(rangeDaysCount / bucketCount);
+      const totalSpan = bucketCount * bucketSize;
+      seriesTitleWave = `全部历史用量脉搏 (跨 ${rangeDaysCount} 天)`;
+      seriesTitleBars = `全部历史模型堆叠 (跨 ${rangeDaysCount} 天)`;
+
+      for (let b = 0; b < bucketCount; b++) {
+        const startOff = totalSpan - 1 - b * bucketSize;
+        const endOff = Math.max(0, startOff - (bucketSize - 1));
+        const dStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - startOff);
+        const dEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() - endOff);
+        const startKey = formatDateKey(dStart);
+        const endKey = formatDateKey(dEnd);
+
+        let bTok = 0;
+        let bTurns = 0;
+        let bChars = 0;
+        let bCny = 0;
+        const bModels = {};
+        for (let off = startOff; off >= endOff; off--) {
+          const dd = new Date(now.getFullYear(), now.getMonth(), now.getDate() - off);
+          const dk = formatDateKey(dd);
+          const st = effectiveDailyMap[dk];
+          if (!st) continue;
+          bTok += Number(st.tokens || 0);
+          bTurns += Number(st.turns || 0);
+          bChars += Number(st.chars || 0);
+          if (st.models) {
+            for (const [mn, mv] of Object.entries(st.models)) {
+              const acc = bModels[mn] || { tokens: 0, turns: 0 };
+              acc.tokens += Number(mv.tokens || 0);
+              acc.turns += Number(mv.turns || 0);
+              bModels[mn] = acc;
+              bCny += estimateApiReferenceCny(mn, mv.tokens || 0).cny;
+            }
+          }
+        }
+        const bSegments = Object.entries(bModels)
+          .map(([mn, mv]) => ({
+            name: mn,
+            tokens: mv.tokens,
+            turns: mv.turns,
+            color: modelColorMap.get(mn) || MODEL_COLOR_PALETTE[0],
+          }))
+          .filter((x) => x.tokens > 0 || x.turns > 0)
+          .sort((a, b2) => b2.tokens - a.tokens);
+
+        const showLabel = b === 0 || b === bucketCount - 1 || b % 6 === 0;
+        dailySeries.push({
+          key: endKey,
+          startKey,
+          endKey,
+          label: showLabel ? endKey.slice(5) : '',
+          tokens: bTok,
+          turns: bTurns,
+          chars: bChars,
+          cny: bCny,
+          source: 'merged',
+          segments: bSegments,
+          detail: `${startKey.slice(5)}~${endKey.slice(5)} · ${bTurns} 轮 · ${formatCompact(bTok)} tok${bCny > 0 ? ` · ≈ ${formatCny(bCny)}` : ''}`,
+        });
+      }
+    } else {
+      const trendLen = rangeKey === '7d' ? 7 : rangeKey === 'all' ? Math.max(14, Math.min(45, rangeDaysCount)) : 30;
+      seriesTitleWave = rangeKey === 'all' ? `全部历史用量脉搏 (${trendLen} 天)` : `近 ${trendLen} 天用量脉搏`;
+      seriesTitleBars = rangeKey === 'all' ? `全部历史模型堆叠 (${trendLen} 天)` : `近 ${trendLen} 天模型堆叠分布`;
+
+      for (let i = trendLen - 1; i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+        const k = formatDateKey(d);
+        const st = effectiveDailyMap[k] || { turns: 0, tokens: 0, chars: 0, models: {}, source: 'measured' };
+        const idxFromStart = trendLen - 1 - i;
+        const labelStep = trendLen > 32 ? 7 : 5;
+        const showLabel =
+          trendLen <= 10 || idxFromStart === trendLen - 1 || idxFromStart === 0 || idxFromStart % labelStep === 0;
+        let dayCny = 0;
+        const daySegments = [];
+        if (st.models) {
+          const sortedMs = Object.entries(st.models)
+            .map(([mn, mv]) => ({ name: mn, tokens: Number(mv.tokens || 0), turns: Number(mv.turns || 0) }))
+            .filter((x) => x.tokens > 0 || x.turns > 0)
+            .sort((a, b) => b.tokens - a.tokens);
+          for (const item of sortedMs) {
+            dayCny += estimateApiReferenceCny(item.name, item.tokens).cny;
+            daySegments.push({
+              name: item.name,
+              tokens: item.tokens,
+              turns: item.turns,
+              color: modelColorMap.get(item.name) || MODEL_COLOR_PALETTE[0],
+            });
+          }
+        } else if (st.tokens > 0) {
+          dayCny = estimateApiReferenceCny('', st.tokens).cny;
+        }
+
+        const srcBadge = st.tokens > 0 ? (st.source === 'history' ? ' · 历史' : ' · 实测') : '';
+        dailySeries.push({
+          key: k,
+          startKey: k,
+          endKey: k,
+          label: showLabel ? k.slice(5) : '',
+          tokens: Number(st.tokens || 0),
+          turns: Number(st.turns || 0),
+          chars: Number(st.chars || 0),
+          cny: dayCny,
+          source: st.source || 'measured',
+          segments: daySegments,
+          detail: `${k}${srcBadge} · ${st.turns || 0} 轮 · ${formatCompact(st.tokens || 0)} tok${dayCny > 0 ? ` · ≈ ${formatCny(dayCny)}` : ''}`,
+        });
+      }
+    }
 
     // 14-week (98-day) GitHub Contribution Heatmap (Monday..Sunday rows x 14 week columns)
     const todayDow = (now.getDay() + 6) % 7; // Mon=0 .. Sun=6
@@ -5659,11 +5941,11 @@
           heatmapMonths.push({ col, label: '' });
         }
       }
-      let topModel = '';
+      let topModels = [];
       let dayCny = 0;
       if (st.models) {
         const entries = Object.entries(st.models).sort((a, b) => (b[1]?.tokens || 0) - (a[1]?.tokens || 0));
-        if (entries.length) topModel = entries[0][0];
+        topModels = entries.slice(0, 2).map(([mn]) => mn);
         for (const [mn, mv] of entries) dayCny += estimateApiReferenceCny(mn, mv.tokens || 0).cny;
       }
       heatmapDays.push({
@@ -5676,7 +5958,7 @@
         chars: Number(st.chars || 0),
         cny: dayCny,
         source: st.source || 'measured',
-        topModel,
+        topModel: topModels.join(' · '),
       });
     }
 
@@ -5710,6 +5992,8 @@
       streak,
       peakDayTokens,
       peakDayLabel: peakDayTokens > 0 ? peakDayKey.slice(5) : '--',
+      seriesTitleWave,
+      seriesTitleBars,
       dailySeries,
       hourlySeries,
       heatmapDays,
@@ -6146,9 +6430,9 @@
     if (usageSubView === 'overview') {
       const chartTitle =
         usageVisualType === 'wave'
-          ? `近 ${a.dailySeries.length} 天用量脉搏`
+          ? a.seriesTitleWave
           : usageVisualType === 'bars'
-            ? `近 ${a.dailySeries.length} 天模型堆叠分布`
+            ? a.seriesTitleBars
             : `${rangeLabels[usageRange]} 24H 极坐标时段刻盘`;
 
       const chartVisualHtml =
@@ -6660,6 +6944,13 @@
         el.classList.toggle('hm-selected', el.dataset.hmKey === d.key);
       });
       updateHmDetailBar(d);
+      // Sync selected heatmap date to Pulse Wave / Stacked Bars if date is inside visible chart range
+      if (usageVisualType !== 'clock' && usageRange !== 'today') {
+        const matchIdx = activeSeries.findIndex(
+          (item) => item.key === d.key || (item.startKey && item.endKey && d.key >= item.startKey && d.key <= item.endKey)
+        );
+        if (matchIdx >= 0) highlightPointInPlace(matchIdx);
+      }
     });
 
     // Interactive SVG Donut hover sync (arc <-> model rows)
@@ -7296,6 +7587,7 @@
             settings[key] = rawVal;
           }
           if (key === 'dockMode') settings.dockModeUserSet = true;
+          if (key === 'theme') themeDetectCache.at = 0;
           if (key === 'quotaDisplayMode' && runtimeState.rawQuota) {
             runtimeState.quotaView = computeQuotaView(runtimeState.rawQuota, {
               mode: settings.quotaDisplayMode,

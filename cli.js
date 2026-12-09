@@ -62,6 +62,7 @@ function printHelp() {
   node cli.js status                              查看后台守护进程与 CDP 端口状态 (只读)
   node cli.js start-daemon [--relaunch] [--focus] 后台静默启动守护并挂载/热更新看板
   node cli.js stop                                停止后台守护进程
+  node cli.js inject [--port 9229]                单次热注入/刷新运行中的豆包窗口
   node cli.js watch [--port 9229]                 前台持续监听并挂载看板（含本地更新服务）
   node cli.js check-update                        检查 GitHub 仓库与最新 Release 版本
   node cli.js update [--port 9229]                从 GitHub 拉取最新版并热更新运行中的豆包窗口
@@ -356,11 +357,13 @@ function openAllowlistedGithubUrl(rawUrl) {
       stdio: 'ignore',
       windowsHide: true,
     });
+    child.on('error', () => {});
     child.unref();
     return true;
   }
   const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
   const child = spawn(opener, [cleanUrl], { detached: true, stdio: 'ignore' });
+  child.on('error', () => {});
   child.unref();
   return true;
 }
@@ -677,6 +680,7 @@ if ($res.ReturnValue -eq 0) { Write-Output $res.ProcessId } else { exit 1 }
     stdio: 'ignore',
     windowsHide: true,
   });
+  child.on('error', () => {});
   child.unref();
   return child.pid;
 }
@@ -701,6 +705,7 @@ function launchDoubaoWithDebug(exe, port) {
     stdio: 'ignore',
     windowsHide: false,
   });
+  child.on('error', () => {});
   child.unref();
 }
 
@@ -889,6 +894,27 @@ async function startControlServer(cdpPort) {
 }
 
 async function runWatchLoop(port, bringToFrontOnce = false) {
+  // Single-owner watcher lock: stop any stale watch instance before taking over
+  const existingPid = readDaemonPid();
+  if (existingPid && existingPid !== process.pid && isPidAlive(existingPid)) {
+    try {
+      process.kill(existingPid, 'SIGTERM');
+    } catch {}
+  }
+  try {
+    fs.writeFileSync(PID_FILE, `${process.pid}\n`, 'utf8');
+  } catch {}
+  const cleanupOwnPid = () => {
+    try {
+      if (readDaemonPid() === process.pid && fs.existsSync(PID_FILE)) {
+        fs.unlinkSync(PID_FILE);
+      }
+    } catch {}
+    process.exit(0);
+  };
+  process.once('SIGINT', cleanupOwnPid);
+  process.once('SIGTERM', cleanupOwnPid);
+
   const { daemonInfo } = await startControlServer(port);
   console.log(
     `[3/3] 豆包 CDP (${port}) 已就绪${daemonInfo ? `，本地更新服务 ${daemonInfo.url}` : ''}，正在持续监听并挂载看板...`
@@ -896,6 +922,15 @@ async function runWatchLoop(port, bringToFrontOnce = false) {
 
   await injectAllTargetsOnce(port, bringToFrontOnce, daemonInfo, false);
   setInterval(() => injectAllTargetsOnce(port, false, daemonInfo, false), POLL_INTERVAL_MS);
+}
+
+async function runInjectOnce(port) {
+  if (!(await isCdpAlive(port))) {
+    console.error(`[错误] 豆包 CDP 端口 (${port}) 未开启，请先运行 node cli.js start-daemon --relaunch。`);
+    process.exit(1);
+  }
+  const count = await injectAllTargetsOnce(port, false, null, true);
+  console.log(`[热注入完成] 已刷新 ${count} 个豆包目标窗口 (v${readLocalVersion()})。`);
 }
 
 async function runWatch(port, relaunch, focus = false) {
@@ -948,6 +983,8 @@ async function runUpdateCli(port) {
     await runWatch(port, relaunch, focus);
   } else if (cmd === 'start-daemon') {
     await runStartDaemon(port, relaunch, focus);
+  } else if (cmd === 'inject') {
+    await runInjectOnce(port);
   } else if (cmd === 'stop') {
     const res = stopDaemonIfRunning();
     console.log(res.stopped ? `已停止后台守护进程 (PID ${res.pid})` : '当前没有运行中的后台守护进程。');
