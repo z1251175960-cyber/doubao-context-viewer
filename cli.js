@@ -903,7 +903,7 @@ function mergeSyncState(current, incoming) {
 
   if (incoming && typeof incoming === 'object') {
     if (incoming.clearLedger === true) {
-      next.ledger = makeEmptyLedger(3);
+      next.ledger = makeEmptyLedger(4);
       next.ledgerClearedAt = Date.now();
     } else if (
       incoming.ledger &&
@@ -915,7 +915,14 @@ function mergeSyncState(current, incoming) {
 
       if (incRev >= curRev) {
         const incDaily = incoming.ledger.daily || {};
-        const mergedDaily = incRev > curRev ? {} : { ...(next.ledger.daily || {}) };
+        const mergedDaily = {};
+        for (const [dk, curSt] of Object.entries(next.ledger.daily || {})) {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(dk) || !curSt || typeof curSt !== 'object') continue;
+          // On repairRev upgrade, preserve valid days absent from incoming so secondary windows never wipe another day
+          if (incRev <= curRev || (!incDaily[dk] && Number(curSt.turns || 0) <= 200)) {
+            mergedDaily[dk] = curSt;
+          }
+        }
         for (const [dk, st] of Object.entries(incDaily)) {
           if (!/^\d{4}-\d{2}-\d{2}$/.test(dk) || !st || typeof st !== 'object') continue;
           const cur = mergedDaily[dk];
@@ -923,7 +930,14 @@ function mergeSyncState(current, incoming) {
           const curTok = Number(cur?.tokens || 0);
           const incTr = Number(st.turns || 0);
           const curTr = Number(cur?.turns || 0);
-          if (incRev > curRev || !cur || incTok > curTok || (incTok === curTok && incTr > curTr)) {
+          const incPeak = Number(st.peakTps || 0);
+          const curPeak = Number(cur?.peakTps || 0);
+          if (
+            incRev > curRev ||
+            !cur ||
+            incTok > curTok ||
+            (incTok === curTok && (incTr > curTr || incPeak > curPeak))
+          ) {
             mergedDaily[dk] = st;
           }
         }
@@ -972,17 +986,28 @@ function mergeSyncState(current, incoming) {
           }
         }
 
-        // Merge recent turns deduplicated by turn hash or ts (replace cleanly on repairRev upgrade)
+        // Merge recent turns deduplicated by turn hash or ts (preserve other days while upgrading repairRev)
         const recentMap = new Map();
-        const recentPool =
-          incRev > curRev
-            ? [...(incoming.ledger.recent || [])]
-            : [...(next.ledger.recent || []), ...(incoming.ledger.recent || [])];
+        const incRecent = Array.isArray(incoming.ledger.recent) ? incoming.ledger.recent : [];
+        const curRecent = Array.isArray(next.ledger.recent) ? next.ledger.recent : [];
+        const recentPool = incRev > curRev
+          ? [
+              ...curRecent.map((r) =>
+                r && curRev < 4 && (Number(r.tps) === 180 || Number(r.tps) === 150) ? { ...r, tps: null } : r
+              ),
+              ...incRecent,
+            ]
+          : [...curRecent, ...incRecent];
         for (const r of recentPool) {
           if (r && Number.isFinite(Number(r.ts))) {
             const rk = r.h ? `h:${r.h}` : `t:${Number(r.ts)}`;
             const prev = recentMap.get(rk);
-            if (!prev || Number(r.tokens || 0) >= Number(prev.tokens || 0)) {
+            if (
+              !prev ||
+              incRev > curRev ||
+              Number(r.tokens || 0) > Number(prev.tokens || 0) ||
+              (Number(r.tokens || 0) === Number(prev.tokens || 0) && r.tps != null && prev.tps == null)
+            ) {
               recentMap.set(rk, r);
             }
           }

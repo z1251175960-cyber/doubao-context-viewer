@@ -1,5 +1,5 @@
 ((rootGlobal) => {
-  const VERSION = '2.1.0';
+  const VERSION = '2.2.0';
   const GITHUB_REPO = 'z1251175960-cyber/doubao-context-viewer';
   const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO}`;
   const GITHUB_API_LATEST = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
@@ -23,6 +23,7 @@
     exportBrandHeader: true,
     exportIncludeThinking: false,
     exportScope: 'all',
+    topbarPos: null,
   };
 
   const GITHUB_MARK_SVG =
@@ -1315,12 +1316,19 @@
     const rawRecent = Array.isArray(src.recent) ? src.recent.filter((r) => r && Number.isFinite(Number(r.ts))) : [];
     const chrono = [...rawRecent].sort((a, b) => Number(a.ts) - Number(b.ts));
     const cleanedRecent = [];
+    const collapsedSubTurnsByDay = {};
     for (const item of chrono) {
       const r = { ...item };
       const ttftN = Number(r.ttft);
       if (!Number.isFinite(ttftN) || ttftN < 0.05 || ttftN > 30) r.ttft = null;
       const tpsN = Number(r.tps);
-      if (!Number.isFinite(tpsN) || tpsN <= 0 || tpsN > 2000 || (tpsN >= 179.9 && Number(r.tokens || 0) < 40)) {
+      if (
+        !Number.isFinite(tpsN) ||
+        tpsN <= 0 ||
+        tpsN > 2000 ||
+        (tpsN >= 179.9 && Number(r.tokens || 0) < 40) ||
+        (prevRev < 4 && (tpsN === 180 || tpsN === 150))
+      ) {
         r.tps = null;
       }
 
@@ -1335,9 +1343,27 @@
           (sameModel &&
             dt < 25000 &&
             (prev.tps == null || r.tps == null || charDiff <= 24));
-        if (isPhantomBurst) {
-          prev.tokens = Math.max(Number(prev.tokens || 0), Number(r.tokens || 0));
-          prev.chars = Math.max(Number(prev.chars || 0), Number(r.chars || 0));
+        const isTinySubTurn =
+          !isPhantomBurst &&
+          prevRev < 4 &&
+          sameModel &&
+          dt < 180000 &&
+          Number(prev.tokens || 0) <= 30 &&
+          Number(r.tokens || 0) <= 30;
+        if (isPhantomBurst || isTinySubTurn) {
+          if (isTinySubTurn) {
+            const dk = formatDateKey(new Date(Number(r.ts)));
+            const mn = normalizeDoubaoModelDisplay(r.model || '豆包');
+            const cb = collapsedSubTurnsByDay[dk] || { total: 0, models: {} };
+            cb.total += 1;
+            cb.models[mn] = (cb.models[mn] || 0) + 1;
+            collapsedSubTurnsByDay[dk] = cb;
+            prev.tokens = Number(prev.tokens || 0) + Number(r.tokens || 0);
+            prev.chars = Number(prev.chars || 0) + Number(r.chars || 0);
+          } else {
+            prev.tokens = Math.max(Number(prev.tokens || 0), Number(r.tokens || 0));
+            prev.chars = Math.max(Number(prev.chars || 0), Number(r.chars || 0));
+          }
           prev.tps = r.tps != null ? r.tps : prev.tps;
           prev.ttft = prev.ttft != null ? prev.ttft : r.ttft;
           prev.ts = Number(r.ts);
@@ -1405,6 +1431,7 @@
       const storeTurns = Number(storeDay?.turns || 0);
       const curTurns = Number(st.turns || 0);
       const isPhantomInflated =
+        prevRev < 3 &&
         storeDay &&
         storeTurns > 0 &&
         (curTurns > Math.max(storeTurns * 1.6, storeTurns + 10) || (prevRev === 2 && curTurns < storeTurns));
@@ -1439,6 +1466,15 @@
           };
         }
       } else {
+        const cb = collapsedSubTurnsByDay[dk];
+        if (cb && cb.total > 0) {
+          st.turns = Math.max(1, Number(st.turns || 0) - cb.total);
+          for (const [mn, cnt] of Object.entries(cb.models || {})) {
+            if (st.models[mn]) {
+              st.models[mn].turns = Math.max(1, Number(st.models[mn].turns || 0) - cnt);
+            }
+          }
+        }
         if ((st.peakTps === 150 || st.peakTps === 180) && maxValidRecentTps > 0) {
           st.peakTps = recDay?.peakTps || maxValidRecentTps;
         }
@@ -1458,6 +1494,21 @@
               mv.ttftSum = 0;
               mv.ttftCount = 0;
             }
+          }
+        }
+      }
+
+      // Always reconcile day/model peakTps & missing in-place turnHash speed samples against cleaned recent[]
+      if (recDay && recDay.tpsCount > 0) {
+        st.peakTps = Math.max(Number(st.peakTps || 0), recDay.peakTps);
+        if (recDay.tpsCount > Number(st.tpsCount || 0)) {
+          st.tpsSum = Math.max(Number(st.tpsSum || 0), recDay.tpsSum);
+          st.tpsCount = recDay.tpsCount;
+        }
+        for (const [mn, rm] of Object.entries(recDay.models || {})) {
+          if (st.models[mn] && rm.tpsCount > Number(st.models[mn].tpsCount || 0)) {
+            st.models[mn].tpsSum = Math.max(Number(st.models[mn].tpsSum || 0), rm.tpsSum);
+            st.models[mn].tpsCount = rm.tpsCount;
           }
         }
       }
@@ -1511,7 +1562,7 @@
     }
 
     return {
-      repairRev: storeHistoryDaily ? Math.max(3, prevRev) : Math.max(1, prevRev),
+      repairRev: storeHistoryDaily ? Math.max(4, prevRev) : Math.max(1, prevRev),
       daily: cleanedDaily,
       models: rebuiltModels,
       recent: finalRecent,
@@ -1550,6 +1601,33 @@
     return { left, top };
   }
 
+  function resolveTopbarCapsuleCoords(
+    winW,
+    winH,
+    capW,
+    capH,
+    savedPos = null,
+    rightObstacleLeft = null,
+    leftTitleRight = null
+  ) {
+    if (savedPos && typeof savedPos === 'object' && Number.isFinite(Number(savedPos.top)) && winW >= 520) {
+      const rawLeft = Number.isFinite(Number(savedPos.rightOffset))
+        ? winW - Number(savedPos.rightOffset) - capW
+        : Number(savedPos.left || 0);
+      const left = Math.round(Math.max(8, Math.min(winW - capW - 8, rawLeft)));
+      const top = Math.round(Math.max(8, Math.min(winH - capH - 8, Number(savedPos.top))));
+      return { left, top, needsCompact: false, isCustom: true };
+    }
+    const rightEdge =
+      Number.isFinite(rightObstacleLeft) && rightObstacleLeft > 160 ? rightObstacleLeft - 10 : winW - 96;
+    const left = Math.round(Math.max(10, Math.min(winW - capW - 10, rightEdge - capW)));
+    const top = 12;
+    const needsCompact = Boolean(
+      Number.isFinite(leftTitleRight) && leftTitleRight > 0 && left < leftTitleRight + 10
+    );
+    return { left, top, needsCompact, isCustom: false };
+  }
+
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     if (typeof module !== 'undefined' && module.exports) {
       module.exports = {
@@ -1576,6 +1654,7 @@
         buildSmoothWavePaths,
         computeDonutSegments,
         resolveFloatingCapsuleCoords,
+        resolveTopbarCapsuleCoords,
         filterTurnsForExport,
         buildMarkdownExport,
         buildHtmlExport,
@@ -1881,6 +1960,7 @@
         }
       } catch {}
     }
+    settingsUpdatedAt = Number(settings._updatedAt || 0);
     if (needsSave) saveSettings();
     if (Number(ledger.repairRev || 0) < 1 && (ledger.totalTurns > 0 || (ledger.recent || []).length > 0)) {
       ledger = repairLedgerAnomalies(ledger, null);
@@ -1889,7 +1969,10 @@
   }
 
   function saveSettings(skipDaemonSync = false) {
-    settingsUpdatedAt = Date.now();
+    if (!skipDaemonSync || !settingsUpdatedAt) {
+      settingsUpdatedAt = Date.now();
+    }
+    settings._updatedAt = settingsUpdatedAt;
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
     } catch {}
@@ -1951,6 +2034,7 @@
           (remoteRev === localRev &&
             (Number(data.ledger.totalTokens || 0) > Number(ledger.totalTokens || 0) ||
               Number(data.ledger.totalTurns || 0) > Number(ledger.totalTurns || 0) ||
+              Number(data.ledger.peakTps || 0) > Number(ledger.peakTps || 0) ||
               (data.ledger.recent || []).length > (ledger.recent || []).length));
         if (shouldAdopt) {
           ledger = {
@@ -1980,6 +2064,8 @@
           const norm = normalizeLoadedSettings(data.settings);
           settings = norm.settings;
           settingsUpdatedAt = remoteTs || Date.now();
+          settings._updatedAt = settingsUpdatedAt;
+          customTopbarPos = null;
           themeDetectCache.at = 0;
           saveSettings(true);
           changed = true;
@@ -2337,7 +2423,7 @@
   }
 
   async function healLedgerWithStoreIfNeeded() {
-    if (tornDown || Number(ledger.repairRev || 0) >= 3) return;
+    if (tornDown || Number(ledger.repairRev || 0) >= 4) return;
     try {
       const storeRes = await callMainRpc('read-store-history', {}, 3200);
       if (tornDown || !storeRes?.ok || !storeRes.data?.daily) return;
@@ -2370,22 +2456,23 @@
     if (turnHash) {
       const existing = ledger.recent.slice(0, 10).find((r) => r && r.h === turnHash);
       if (existing) {
+        const entryKey = formatDateKey(new Date(Number(existing.ts || now.getTime())));
+        const entry = ledger.daily[entryKey] || ledger.daily[key];
+        const dm = entry?.models?.[modelName];
+        const lm = ledger.models?.[modelName];
         const deltaTok = Math.max(0, turnTokens - Number(existing.tokens || 0));
         const deltaChars = Math.max(0, turnChars - Number(existing.chars || 0));
-        const entry = ledger.daily[key];
         if (entry && (deltaTok > 0 || deltaChars > 0)) {
           entry.tokens = (entry.tokens || 0) + deltaTok;
           entry.chars = (entry.chars || 0) + deltaChars;
           if (!entry.hourly) entry.hourly = {};
           entry.hourly[hourKey] = (entry.hourly[hourKey] || 0) + deltaTok;
-          const dm = entry.models?.[modelName];
           if (dm) {
             dm.tokens = (dm.tokens || 0) + deltaTok;
             dm.chars = (dm.chars || 0) + deltaChars;
           }
           ledger.totalTokens = (ledger.totalTokens || 0) + deltaTok;
           ledger.totalChars = (ledger.totalChars || 0) + deltaChars;
-          const lm = ledger.models?.[modelName];
           if (lm) {
             lm.tokens = (lm.tokens || 0) + deltaTok;
             lm.chars = (lm.chars || 0) + deltaChars;
@@ -2395,8 +2482,50 @@
         existing.chars = Math.max(Number(existing.chars || 0), turnChars);
         if (validTps && existing.tps == null) {
           existing.tps = Number(tpsVal.toFixed(1));
+          if (entry) {
+            entry.tpsSum = (entry.tpsSum || 0) + tpsVal;
+            entry.tpsCount = (entry.tpsCount || 0) + 1;
+            entry.peakTps = Math.max(entry.peakTps || 0, tpsVal);
+          }
+          if (dm) {
+            dm.tpsSum = (dm.tpsSum || 0) + tpsVal;
+            dm.tpsCount = (dm.tpsCount || 0) + 1;
+          }
+          if (lm) {
+            lm.tpsSum = (lm.tpsSum || 0) + tpsVal;
+            lm.tpsCount = (lm.tpsCount || 0) + 1;
+          }
+          ledger.tpsSum = (ledger.tpsSum || 0) + tpsVal;
+          ledger.tpsCount = (ledger.tpsCount || 0) + 1;
+          ledger.peakTps = Math.max(ledger.peakTps || 0, tpsVal);
         }
-        if (validQCost > 0) existing.quotaCost = validQCost;
+        if (validTtft && existing.ttft == null) {
+          existing.ttft = Number(ttftVal.toFixed(2));
+          if (entry) {
+            entry.ttftSum = (entry.ttftSum || 0) + ttftVal;
+            entry.ttftCount = (entry.ttftCount || 0) + 1;
+          }
+          if (dm) {
+            dm.ttftSum = (dm.ttftSum || 0) + ttftVal;
+            dm.ttftCount = (dm.ttftCount || 0) + 1;
+          }
+          if (lm) {
+            lm.ttftSum = (lm.ttftSum || 0) + ttftVal;
+            lm.ttftCount = (lm.ttftCount || 0) + 1;
+          }
+          ledger.ttftSum = (ledger.ttftSum || 0) + ttftVal;
+          ledger.ttftCount = (ledger.ttftCount || 0) + 1;
+        }
+        if (validQCost > 0) {
+          const prevQ = Number(existing.quotaCost || 0);
+          const deltaQ = Number(Math.max(0, validQCost - prevQ).toFixed(2));
+          if (deltaQ > 0) {
+            if (entry) entry.quotaCost = Number(((entry.quotaCost || 0) + deltaQ).toFixed(2));
+            if (dm) dm.quotaCost = Number(((dm.quotaCost || 0) + deltaQ).toFixed(2));
+            if (lm) lm.quotaCost = Number(((lm.quotaCost || 0) + deltaQ).toFixed(2));
+          }
+          existing.quotaCost = Math.max(prevQ, validQCost);
+        }
         existing.ts = now.getTime();
         saveLedger();
         return;
@@ -3046,8 +3175,8 @@
       : speedState.emaCps ?? (validRate ? fallbackCps : null);
 
     const turnUid =
-      settledMsgId ||
       storeLastAssist?.domId ||
+      settledMsgId ||
       `${currentRoute}:a${Math.max(1, lastAssist.count || conversationSnapshot.turns.length)}`;
     const turnHash = fnv1aHex(turnUid);
     const sig = `${turnHash}:${finalChars}`;
@@ -5195,6 +5324,14 @@
     });
 
     addTrackedListener(window, 'mouseup', () => {
+      if (dragging && dragMoved && settings.dockMode === 'topbar' && customTopbarPos) {
+        const capW = els.capsule?.offsetWidth || 260;
+        settings.topbarPos = {
+          rightOffset: Math.max(8, Math.round(window.innerWidth - (customTopbarPos.left + capW))),
+          top: Math.round(customTopbarPos.top),
+        };
+        saveSettings();
+      }
       dragging = false;
     });
 
@@ -5489,6 +5626,39 @@
     return { sp: getSpeedDisplay(), used, budget, pct };
   }
 
+  function measureTopbarObstacles() {
+    let rightObstacleLeft = null;
+    let leftTitleRight = null;
+    try {
+      const winW = window.innerWidth;
+      const btns = document.querySelectorAll(
+        '[data-testid="conversation_header_more_button"], [data-testid="thread_share_btn_right_side"], button, [role="button"]'
+      );
+      for (const el of btns) {
+        if (!el || isExcludedElement(el) || !isElementVisible(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.top < 0 || r.top > 48 || r.height > 44 || r.width > 160) continue;
+        if (r.left > winW * 0.62) {
+          if (rightObstacleLeft == null || r.left < rightObstacleLeft) {
+            rightObstacleLeft = r.left;
+          }
+        }
+      }
+      const titles = document.querySelectorAll(
+        '[data-testid="editable_conversation_name"], [data-testid="conversation_header_tip_text"]'
+      );
+      for (const el of titles) {
+        if (!el || isExcludedElement(el) || !isElementVisible(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.top < 0 || r.top > 52 || r.width <= 0) continue;
+        if (leftTitleRight == null || r.right > leftTitleRight) {
+          leftTitleRight = r.right;
+        }
+      }
+    } catch {}
+    return { rightObstacleLeft, leftTitleRight };
+  }
+
   function positionCapsule(metaInput = null) {
     if (!els.capsule) return;
     const meta = metaInput || buildCapsuleMeta();
@@ -5496,18 +5666,52 @@
     if (settings.dockMode === 'topbar') {
       clearInlineToolbarMode(meta);
       ensureResizeObserver(null);
-      if (customTopbarPos) {
-        els.capsule.style.left = `${customTopbarPos.left}px`;
-        els.capsule.style.top = `${customTopbarPos.top}px`;
-        els.capsule.style.right = 'auto';
-        els.capsule.style.bottom = 'auto';
-      } else {
-        els.capsule.style.top = '12px';
-        els.capsule.style.right = '96px';
-        els.capsule.style.left = 'auto';
-        els.capsule.style.bottom = 'auto';
+      const initTier = window.innerWidth < 460 ? 'compact' : 'full';
+      applyCapsuleTexts(meta.sp, meta.used, meta.budget, meta.pct, initTier);
+      const savedTopbar = customTopbarPos
+        ? { left: customTopbarPos.left, top: customTopbarPos.top }
+        : settings.topbarPos;
+      const obs = savedTopbar && window.innerWidth >= 520 ? { rightObstacleLeft: null, leftTitleRight: null } : measureTopbarObstacles();
+      let capW = els.capsule.offsetWidth || 260;
+      let capH = els.capsule.offsetHeight || 29;
+      let coords = resolveTopbarCapsuleCoords(
+        window.innerWidth,
+        window.innerHeight,
+        capW,
+        capH,
+        savedTopbar,
+        obs.rightObstacleLeft,
+        obs.leftTitleRight
+      );
+      if (coords.needsCompact) {
+        for (const tryTier of ['compact', 'slim']) {
+          applyCapsuleTexts(meta.sp, meta.used, meta.budget, meta.pct, tryTier);
+          capW = els.capsule.offsetWidth || capW;
+          capH = els.capsule.offsetHeight || capH;
+          coords = resolveTopbarCapsuleCoords(
+            window.innerWidth,
+            window.innerHeight,
+            capW,
+            capH,
+            null,
+            obs.rightObstacleLeft,
+            obs.leftTitleRight
+          );
+          if (!coords.needsCompact) break;
+        }
       }
-      applyPopupYield(els.capsule.getBoundingClientRect());
+      els.capsule.style.left = `${coords.left}px`;
+      els.capsule.style.top = `${coords.top}px`;
+      els.capsule.style.right = 'auto';
+      els.capsule.style.bottom = 'auto';
+      applyPopupYield({
+        left: coords.left,
+        top: coords.top,
+        right: coords.left + capW,
+        bottom: coords.top + capH,
+        width: capW,
+        height: capH,
+      });
       return;
     }
 
@@ -5636,19 +5840,25 @@
       };
     }
     if (speedState.phase === 'streaming') {
-      if (speedState.isPausedForTool) {
-        return {
-          visible: true,
-          dotClass: 'waiting',
-          text: '思考/执行中',
-          compactText: '执行中',
-          title: '模型正在思考或调用工具，完成后继续测速',
-        };
-      }
       const rate = settings.speedUnit === 'char' ? speedState.emaCps : speedState.emaTps;
       const numStr =
         rate != null && Number.isFinite(rate) ? `${rate >= 100 ? rate.toFixed(0) : rate.toFixed(1)}` : null;
       const ttftStr = speedState.ttftSec != null ? ` · 首字 ${speedState.ttftSec.toFixed(1)}s` : '';
+      const nowPerf = performance.now();
+      const stalledForThinking =
+        numStr == null &&
+        speedState.streamStartMs > 0 &&
+        nowPerf - speedState.streamStartMs > 1800 &&
+        nowPerf - (speedState.lastDeltaMs || speedState.streamStartMs) > 1200;
+      if (speedState.isPausedForTool || stalledForThinking) {
+        return {
+          visible: true,
+          dotClass: 'waiting',
+          text: `思考/执行中${ttftStr}`,
+          compactText: '执行中',
+          title: '模型正在思考或调用工具，完成后继续测速',
+        };
+      }
       return {
         visible: true,
         dotClass: 'streaming',
@@ -6059,6 +6269,34 @@
     }
 
     const ctxCard = els.modalBody?.querySelector('#magCtxCard');
+    ctxCard?.querySelector('#ctxCopySummaryBtn')?.addEventListener('click', async () => {
+      const budget = getEffectiveContextBudget();
+      const used = conversationSnapshot.totalTokens || 0;
+      const pct = Math.min(100, Math.round((used / budget) * 100));
+      const p = conversationSnapshot.parts || {};
+      const partBits = WAFFLE_PART_ORDER
+        .filter((k) => Number(p[k] || 0) > 0)
+        .map((k) => `${WAFFLE_PART_LABELS[k]} ${formatCompact(p[k])}`)
+        .join(' / ');
+      const sp = getSpeedDisplay();
+      const qWin = runtimeState.quotaView?.capsuleWindow || null;
+      const isLeft = settings.quotaDisplayMode !== 'used';
+      const qLine = qWin
+        ? `${qWin.title}：${isLeft ? '余' : '用'} ${isLeft ? qWin.leftPct : qWin.usedPct}%${qWin.dailyAllowanceText ? ` (${qWin.dailyAllowanceText})` : ''}${qWin.resetInText ? ` · ${qWin.resetInText}` : ''}`
+        : '官方额度：未同步';
+      const lines = [
+        `豆包会话状态摘要 (Doubao Context Viewer v${VERSION})`,
+        `- 当前模型：${getActiveModelDisplayLine()}`,
+        `- 上下文占用：${formatCompact(used)} / ${formatCompact(budget)} (${pct}%，共 ${conversationSnapshot.turns.length} 条消息${conversationSnapshot.officialCalibrated ? ' · 官方精确' : ''})${partBits ? ` [${partBits}]` : ''}`,
+        `- 生成速率：${sp.text} · ${qLine}`,
+      ];
+      try {
+        await navigator.clipboard.writeText(lines.join('\n'));
+        showToast('已复制当前会话状态摘要');
+      } catch {
+        showToast('剪贴板写入失败');
+      }
+    });
     const grid = els.modalBody?.querySelector('#ctxWaffle');
     const tip = els.modalBody?.querySelector('#ctxTip');
     if (ctxCard && grid && tip) {
@@ -6474,6 +6712,7 @@
           <span class="ctx-title">上下文窗口</span>
           <span class="grow"></span>
           <code class="ctx-model" id="ctxModelBadge">${escapeHtml(getActiveModelDisplayLine())}</code>
+          <button class="ctx-detail-btn" id="ctxCopySummaryBtn" type="button" title="复制当前会话上下文、模型与官方额度摘要">复制摘要</button>
           <span class="ctx-state ${isLive ? 'live' : conversationSnapshot.officialCalibrated || runtimeState.storeActive || runtimeState.activeModel ? 'synced' : ''}" id="ctxStatePill">
             <i></i><span>${isLive ? '实时生成' : conversationSnapshot.officialCalibrated ? '官方精确校准' : runtimeState.storeActive ? '全量会话穿透' : runtimeState.activeModel ? '已同步模型' : '估算'}</span>
           </span>
@@ -8452,7 +8691,7 @@
       }
       clearConfirmArmed = false;
       ledger = {
-        repairRev: 3,
+        repairRev: 4,
         daily: {},
         models: {},
         recent: [],
@@ -8494,7 +8733,8 @@
       const c = JSON.parse(raw);
       if (c && typeof c === 'object') {
         updateState.checkedAt = Number(c.checkedAt || 0);
-        updateState.latestVersion = c.latestVersion || VERSION;
+        const cachedVer = c.latestVersion || VERSION;
+        updateState.latestVersion = compareSemver(cachedVer, VERSION) >= 0 ? cachedVer : VERSION;
         updateState.releaseUrl = c.releaseUrl || `${GITHUB_REPO_URL}/releases/latest`;
         updateState.releaseNotes = c.releaseNotes || '';
         updateState.localCommit = c.localCommit || null;
@@ -9069,9 +9309,16 @@
           <div class="form-row">
             <div>
               <div class="form-title">胶囊挂载位置</div>
-              <div class="form-desc">默认内嵌在对话框底栏空位，窄窗自动上移，或改为右上角拖拽</div>
+              <div class="form-desc">默认内嵌在对话框底栏空位，右上角模式自动避让标题栏按钮并记住拖拽位置</div>
             </div>
-            ${segGroup('dockMode', [['toolbar', '底栏内嵌'], ['composer', '框上方'], ['topbar', '右上角拖拽']], settings.dockMode)}
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              ${segGroup('dockMode', [['toolbar', '底栏内嵌'], ['composer', '框上方'], ['topbar', '右上角拖拽']], settings.dockMode)}
+              ${
+                settings.dockMode === 'topbar' && settings.topbarPos
+                  ? '<button class="ctx-detail-btn" id="resetTopbarPosBtn" type="button" title="恢复右上角自动避让位置">重置位置</button>'
+                  : ''
+              }
+            </div>
           </div>
           <div class="form-row">
             <div>
@@ -9142,6 +9389,15 @@
         });
         fetchAutostartStatus();
       }
+
+      els.modalBody.querySelector('#resetTopbarPosBtn')?.addEventListener('click', () => {
+        customTopbarPos = null;
+        settings.topbarPos = null;
+        saveSettings();
+        renderCapsuleOnly();
+        renderDashboard();
+        showToast('已重置右上角自动避让位置');
+      });
 
       els.modalBody.querySelectorAll('[data-setting-group]').forEach((group) => {
         group.addEventListener('click', (e) => {
@@ -9265,13 +9521,14 @@
           renderCapsuleOnly();
         }
         resetSettleIdleTimer();
-      } else if (detail.type === 'reply-end') {
-        settleStream(detail.ts || performance.now());
-      } else if (detail.type === 'end' || detail.type === 'error') {
-        // In Doubao Work/Slides mode, /chat/async/chunk_stream reconnects every few seconds while the stop button stays active
-        if (isAsyncPoll && isDoubaoGeneratingDom()) {
+      } else if (detail.type === 'reply-end' || detail.type === 'end' || detail.type === 'error') {
+        // In Doubao Work/Slides/Agent mode, sub-steps emit reply-end or reconnect async polls while stop button stays active
+        const nowPerf = performance.now();
+        const activeGenDom = isDoubaoGeneratingDom();
+        const underTenMin = nowPerf - (speedState.streamStartMs || speedState.waitStartMs || nowPerf) < 600000;
+        if (activeGenDom && underTenMin && (isAsyncPoll || detail.type === 'reply-end' || speedState.phase === 'streaming')) {
           speedState.sseActive = false;
-          speedState.sseHandoffUntil = performance.now() + 12000;
+          speedState.sseHandoffUntil = nowPerf + 15000;
           if (speedState.phase === 'streaming') {
             speedState.isPausedForTool = true;
             startFastPollIfNeeded();
@@ -9282,12 +9539,12 @@
         }
         if (
           detail.type === 'end' &&
-          performance.now() < (speedState.sseHandoffUntil || 0) &&
+          nowPerf < (speedState.sseHandoffUntil || 0) &&
           speedState.streamChars === 0
         ) {
           return;
         }
-        settleStream(detail.ts || performance.now());
+        settleStream(detail.ts || nowPerf);
       }
     });
 
@@ -9367,8 +9624,17 @@
       hideQuickPop();
       schedulePositionCapsule();
     });
+    addTrackedListener(window, 'focus', () => {
+      if (!tornDown) syncStateWithDaemon();
+    });
+    addTrackedListener(document, 'visibilitychange', () => {
+      if (!tornDown && !document.hidden) syncStateWithDaemon();
+    });
     addTrackedInterval(schedulePositionCapsule, 900);
     addTrackedInterval(refreshConversationAndCheckGrowth, 1200);
+    addTrackedInterval(() => {
+      if (!tornDown) syncStateWithDaemon();
+    }, 25000);
     // Lightweight in-memory model/effort/full-conversation sync (zero network calls)
     addTrackedInterval(() => {
       if (!tornDown) syncRuntimeMeta({ includeQuota: false, includeConversation: true });
@@ -9495,7 +9761,6 @@
     syncHeaderUpdatePill();
     setupListeners();
     renderAll();
-    syncStateWithDaemon();
     if (isDoubaoGeneratingDom()) {
       refreshConversationAndCheckGrowth();
     }
@@ -9504,13 +9769,15 @@
       initQuotaTimer = null;
       if (!tornDown) syncRuntimeMeta({ includeQuota: true, includeConversation: true });
     }, 1000);
-    // One-time self-healing ledger calibration against in-memory store ground truth (cleans pre-v2.0 async poll duplicates)
-    if (Number(ledger.repairRev || 0) < 3) {
-      initHealTimer = setTimeout(() => {
-        initHealTimer = null;
-        if (!tornDown) healLedgerWithStoreIfNeeded();
-      }, 1350);
-    }
+    // Sync daemon state first, then run one-time self-healing ledger calibration (repairRev 4) against store ground truth
+    syncStateWithDaemon().finally(() => {
+      if (!tornDown && Number(ledger.repairRev || 0) < 4) {
+        initHealTimer = setTimeout(() => {
+          initHealTimer = null;
+          if (!tornDown) healLedgerWithStoreIfNeeded();
+        }, 1250);
+      }
+    });
     // Throttled background GitHub update check (every 4 hours)
     if (
       settings.autoCheckUpdate !== false &&

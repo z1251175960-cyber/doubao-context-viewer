@@ -1,21 +1,20 @@
-# 豆包额度与上下文看板 (Doubao Context Viewer v2.1.0)
+# 豆包额度与上下文看板 (Doubao Context Viewer v2.2.0)
 
 GitHub 仓库：[https://github.com/z1251175960-cyber/doubao-context-viewer](https://github.com/z1251175960-cyber/doubao-context-viewer)
 
 参考 **Magpie** 与 `antigravity-context-viewer` 设计的**零外部依赖**豆包增强工具，同时支持 **豆包桌面端免改包 CDP 伴侣模式（Doubao.exe）** 与 **浏览器扩展模式（网页版 `doubao.com`）**。
 
-## 核心功能（v2.1.0）
+## 核心功能（v2.2.0）
 
-- **悬浮胶囊智能水平避让与额度日均预算（`HOOK_VERSION = 9`）**：
-  - 修复分屏（如 Office Slides 侧栏）或回到底部按钮（`[data-testid="to-bottom-button"]`）出现时，上方悬浮胶囊无条件大幅上跳遮挡对话正文的问题；改为优先在输入框上方水平左移/右移避让，仅在极窄窗时才向上回退。
-  - 官方额度引擎新增**活动/限时额度池日均可用预算**（如 `日均可用 620/天`）与基于 `start_time ~ end_time` 的通用线性消耗节奏（`偏快 / 宽裕 / 节奏均衡`），同步呈现在看板「当前会话」额度卡与胶囊悬停 Quick-HUD。
-  - `main-world-hook.js` (`HOOK_VERSION = 9`) 升级历史会话模型归类：当早期或标准轮次缺少 `commerce_model_data_v1` 时，自动回溯 `model_item_key`、目录映射及同会话模型上下文，显著减少「豆包默认模型」兜底归类。
-- **按范围导出（全部 / 仅 AI / 仅代码块）与结构化 JSON 对话归档**：
-  - 「导出对话」页签新增内容范围筛选（`全部消息` / `仅 AI 回复` / `仅代码块`）与实时预估条数 / 代码块数 / Token 统计，并支持一键下载零隐私泄露（不导出任何会话/消息/账号 ID）的结构化 `.json` 对话文件。
-- **Windows 开机静默守护管理（免管理员权限）**：
-  - 新增 `node cli.js autostart [status|on|off]` 命令与守护进程 `/api/autostart` 本地认证接口，并在看板「设置」页签提供一键开关（写入当前用户 `HKCU\...\Run` -> 隐藏启动脚本 `.autostart.vbs`，默认保持系统原状态不主动开启）。
-- **异步工作流稳态引擎、自动压缩检测与逐轮官方遥测（v2.0.0 延续增强）**：
-  - 彻底消除 `/chat/async/chunk_stream` 重复记账、假首字延迟与小窗误触，自动过滤重新生成废弃分支并内置跨窗 `repairRev` 账本自愈；支持 Sparkline 自动上下文压缩标注、逐轮官方遥测详情抽屉、200 格官方精确华夫图、流光 Bento 三视图统计、全局快捷键 **`Alt+D`** 与 GitHub 一键热更新。
+- **多步 Agent / 深度思考流式连续性与跨重连去重（`HOOK_VERSION = 10`）**：
+  - 将 `/chat/async/chunk_stream` 的块长度快照表提升为全局有界 `globalSnapshotLens`，彻底消除每 ~3.5 秒异步轮询重连时重复回放已有文本导致的工具态重置与「计算中」滞留；同步在 `reply-end` / `end` 事件上加入停止按钮存活守卫，避免长任务多步执行期间提前拆分 7–23 token 的碎片轮次。
+  - 修复同消息 `turnHash` 二次就地更新时遗漏 `tps` / `peakTps` / `ttft` / `quotaCost` 汇总的问题，并升级至 `repairRev: 4` 跨窗账本自愈（自动清洗历史 `180/150` 钳位脏峰、合并碎片子轮并恢复真实峰值速率）。
+- **右上角胶囊智能避让标题栏按钮与拖拽位置持久化**：
+  - 处于「右上角拖拽」模式时，自动检测豆包顶部原生按钮（「更多 / 分享链接 / 对话摘要 / 新建标签页」）与居中标题位置，默认精准停靠在其左侧空隙（窄标题栏自动切换紧凑层级），并持久化保存你的自定义拖拽位置（设置页支持一键「重置位置」）。
+- **多窗口后台实时同步、更新缓存校准与会话摘要一键复制**：
+  - 新增聚焦/可见性切换及 25 秒后台轻量同步，使主窗与 `400×600` 侧边小窗的设置（如挂载位置）与当日统计实时一致；修复版本升级后「设置」页残留旧版本号缓存的问题；在「当前会话」上下文标题栏新增一键「复制摘要」按钮。
+- **v2.1.0 核心能力完整保留**：
+  - 输入框上方胶囊水平智能避让回到底部按钮、活动/限时额度池日均可用预算与通用节奏、按范围导出（`全部消息 / 仅 AI 回复 / 仅代码块`）与结构化 `.json` 对话归档、`node cli.js autostart [status|on|off]` Windows 开机静默自启、200 格官方精确华夫图、流光 Bento 三视图统计、全局快捷键 **`Alt+D`** 与 GitHub 一键热更新。
 
 ---
 
@@ -32,12 +31,12 @@ GitHub 仓库：[https://github.com/z1251175960-cyber/doubao-context-viewer](htt
 常用 CLI 命令：
 
 ```bash
-node cli.js check          # 检测环境、CDP 与开机自启状态
-node cli.js inject         # 单次热注入/刷新运行中的豆包窗口
+node cli.js check            # 检测环境、CDP 与开机自启状态
+node cli.js inject           # 单次热注入/刷新运行中的豆包窗口
 node cli.js autostart status # 查看/开关 Windows 开机静默自启 (status|on|off)
-node cli.js check-update   # 检查 GitHub 最新版本与提交状态
-node cli.js update         # 一键拉取 GitHub 最新版并热更新豆包窗口
-node cli.js stop           # 停止后台守护进程
+node cli.js check-update     # 检查 GitHub 最新版本与提交状态
+node cli.js update           # 一键拉取 GitHub 最新版并热更新豆包窗口
+node cli.js stop             # 停止后台守护进程
 ```
 
 ### 方式 B：浏览器扩展模式（网页版 `doubao.com`）

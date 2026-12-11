@@ -1,5 +1,5 @@
 (() => {
-  const HOOK_VERSION = 9;
+  const HOOK_VERSION = 10;
   if (window.__DBCV_MAIN_HOOK_VER__ === HOOK_VERSION) return;
   window.__DBCV_MAIN_HOOK_VER__ = HOOK_VERSION;
   window.__DBCV_MAIN_HOOKED__ = true;
@@ -1207,6 +1207,21 @@
     return { answer: '', thinking: '' };
   }
 
+  const globalSnapshotLens = new Map();
+  function getSnapshotLen(key, localMap) {
+    return localMap.has(key) ? localMap.get(key) : (globalSnapshotLens.get(key) || 0);
+  }
+  function setSnapshotLen(msgId, key, val, localMap) {
+    localMap.set(key, val);
+    if (msgId && msgId !== 'm') {
+      if (!globalSnapshotLens.has(key) && globalSnapshotLens.size >= 400) {
+        const oldest = globalSnapshotLens.keys().next().value;
+        if (oldest !== undefined) globalSnapshotLens.delete(oldest);
+      }
+      globalSnapshotLens.set(key, val);
+    }
+  }
+
   function createSseStreamTracker(streamId, reqStart, url) {
     const isAsyncPoll = /\/chat\/async\/chunk_stream/i.test(String(url || ''));
     let buffer = '';
@@ -1252,15 +1267,15 @@
         if (!txt) continue;
         lastChunkKind = kind;
         if (isAppendPatch) {
-          const prev = snapshotLens.get(key) || 0;
-          snapshotLens.set(key, prev + txt.length);
+          const prev = getSnapshotLen(key, snapshotLens);
+          setSnapshotLen(msgId, key, prev + txt.length, snapshotLens);
           if (kind === 'thinking') thinkingDelta += txt;
           else answerDelta += txt;
         } else {
-          const prev = snapshotLens.get(key) || 0;
+          const prev = getSnapshotLen(key, snapshotLens);
           if (txt.length > prev) {
             const added = txt.slice(prev);
-            snapshotLens.set(key, txt.length);
+            setSnapshotLen(msgId, key, txt.length, snapshotLens);
             if (kind === 'thinking') thinkingDelta += added;
             else answerDelta += added;
           }
